@@ -5369,7 +5369,7 @@ export class Application {
           const identity = artifactIdentity.exec(input.artifact_id);
           const run = identity && (await reader.get('execution_jobs', identity[1]!));
           ensure(run && run.project_id === input.project_id, 'NOT_FOUND', 'Execution run not found.');
-          const ticket = await this.ticket(reader, input.project_id, run.ticket_id);
+          const ticket = await this.ticket(reader, input.project_id, input.ticket_id ?? run.ticket_id);
           const submission = (
             await reader.find('submissions', {
               where: { project_id: input.project_id, ticket_id: ticket.id },
@@ -5382,7 +5382,7 @@ export class Application {
           )[0];
           ensure(
             submission?.requirements_revision === ticket.requirements_revision &&
-              run.requirements_revision === ticket.requirements_revision &&
+              (run.ticket_id !== ticket.id || run.requirements_revision === ticket.requirements_revision) &&
               submission.evidence.some((item) => item.references.includes(input.artifact_id)),
             'FORBIDDEN',
             'Reviewer artifact reads require an exact reference in the current submission.',
@@ -6400,7 +6400,7 @@ export class Application {
     });
     const maxTokens = input.max_tokens ?? { brief: 4096, standard: 8192, full: 32768 }[input.detail];
     const fingerprint = digest({
-      ...(reviewer ? { reviewer: true } : {}),
+      ...(reviewer ? { reviewer: true, artifact_reference_scope: 'reviewing_ticket' } : {}),
       authorization_binding,
       actor: { id: actor.id, kind: actor.kind, system_admin: actor.system_admin },
       role: member?.role ?? null,
@@ -6650,6 +6650,7 @@ export class Application {
             arguments: {
               project_id: project.id,
               artifact_id: reference,
+              ticket_id: ticket.id,
               offset: 0,
               length: 65536,
               max_tokens: 8192,

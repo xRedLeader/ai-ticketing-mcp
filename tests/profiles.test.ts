@@ -359,6 +359,10 @@ it('serves profile-specific HTTP catalogs and prompts without changing scope aut
         await client.close();
       }
     }
+    for (const profile of ['executor', 'full', 'reviewer']) {
+      const artifact = catalogs.get(profile)!.find(({ name }) => name === 'artifact_read')!;
+      assert.equal(Object.hasOwn(artifact.inputSchema.properties ?? {}, 'ticket_id'), profile === 'reviewer');
+    }
     for (const profile of ['worker', 'executor'])
       for (const tool of catalogs.get(profile)!)
         assert.deepEqual(

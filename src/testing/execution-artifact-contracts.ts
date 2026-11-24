@@ -203,6 +203,54 @@ export function registerExecutionArtifactContracts(name: string, factory: () => 
       hasCode('FORBIDDEN'),
     );
   });
+  check('opens exact evidence from another ticket using the reviewing ticket in the packet', async (f) => {
+    const ticket = await f.ticket();
+    await f.call(f.worker.id, 'ticket_update', {
+      ticket_id: ticket.id,
+      expected_revision: ticket.revision,
+      criteria: ['Verify the published result independently.'],
+    });
+    const claim = await f.claim(ticket.id);
+    const current = (await f.app.execute(f.worker.id, 'ticket_get', {
+      project_id: f.project.id,
+      ticket_id: ticket.id,
+    })) as any;
+    const submission = (await f.app.execute(f.worker.id, 'ticket_submit', {
+      project_id: f.project.id,
+      ticket_id: ticket.id,
+      claim_token: claim.claim.token,
+      expected_revision: current.ticket.revision,
+      idempotency_key: randomUUID(),
+      summary: 'Review the reference from the related ticket.',
+      evidence: current.criteria.map((criterion: any) => ({
+        criterion_id: criterion.id,
+        result: 'pass',
+        summary: 'Published execution result.',
+        references: [f.refs[2]],
+      })),
+    })) as any;
+    const context = (await f.app.execute(
+      f.reviewer.id,
+      'ticket_context',
+      { project_id: f.project.id, ticket_id: ticket.id },
+      'reviewer',
+    )) as any;
+    const route = context.omitted.find((item: any) => item.section === 'submission_artifact');
+    assert.equal(route.required_before, 'review');
+    const reviewRead = (args: Record<string, unknown>, actor = f.reviewer.id) =>
+      f.app.execute(actor, 'artifact_read', args, 'reviewer') as Promise<any>;
+    assert.equal((await reviewRead(route.arguments)).status, 'available');
+    assert.equal(route.arguments.ticket_id, ticket.id);
+    await assert.rejects(reviewRead({ ...route.arguments, artifact_id: f.refs[0] }), hasCode('FORBIDDEN'));
+    await assert.rejects(reviewRead(route.arguments, f.outsider.id), hasCode('FORBIDDEN'));
+    await f.call(f.worker.id, 'ticket_update', {
+      ticket_id: ticket.id,
+      expected_revision: submission.ticket.revision,
+      criteria: ['Revised review criterion.'],
+    });
+    await assert.rejects(reviewRead(route.arguments), hasCode('FORBIDDEN'));
+  });
+
   check('makes captured gaps, past-end, missing and expired artifacts explicit', async (f) => {
     const gap = await f.read({ offset: f.content.length - 3, length: 20 });
     assert.equal(gap.range.returned_length, 3);

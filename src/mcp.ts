@@ -8,6 +8,8 @@ import { serializeSuccessEnvelope } from './envelope.js';
 import { readWorkerAdvice } from './worker-guidance.js';
 import defaultWorkerGuide from './worker-advice.json' with { type: 'json' };
 
+const artifactReadWithoutReview = schemas.artifact_read.omit({ ticket_id: true });
+
 export interface Principal {
   actorId: string;
   scopes: Set<string>;
@@ -73,7 +75,10 @@ export function createMcpServer(
       operation,
       {
         description: descriptions[operation],
-        inputSchema: schemas[operation],
+        inputSchema:
+          operation === 'artifact_read' && profile !== 'reviewer'
+            ? artifactReadWithoutReview
+            : schemas[operation],
         outputSchema: toolOutputSchema(operation, !!guideFile),
         annotations: {
           readOnlyHint: readOperations.has(operation),

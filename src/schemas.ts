@@ -218,6 +218,9 @@ export const schemas = {
     .object({
       ...project,
       artifact_id: z.string().regex(artifactIdentity),
+      ticket_id: id
+        .optional()
+        .describe('Ticket under review when the artifact is cited from another ticket.'),
       offset: z
         .number()
         .int()
