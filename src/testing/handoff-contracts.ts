@@ -12,7 +12,7 @@ import { serializeSuccessEnvelope } from '../envelope.js';
 import { fixture, hasCode, type ContractAdapters } from './contracts.js';
 
 export function registerHandoffContractTests(name: string, factory: () => Promise<ContractAdapters>) {
-  async function setup(t: import('node:test').TestContext, pinned = false) {
+  async function setup(t: import('node:test').TestContext, pinned = false, autoAssign = true) {
     const adapters = await factory();
     await adapters.storage.migrate();
     const f = await fixture(adapters);
@@ -44,6 +44,7 @@ export function registerHandoffContractTests(name: string, factory: () => Promis
       : undefined;
     const options = {
       ...adapters,
+      autoAssignProjects: autoAssign ? [f.project.id] : [],
       now: () => f.clock.now,
       executionRecipes: [{ id: 'verify', fingerprint: 'a'.repeat(64), project_ids: [f.project.id] }],
       clientCapabilities,
@@ -150,6 +151,7 @@ export function registerHandoffContractTests(name: string, factory: () => Promis
 
   it(`${name} handoff: preserves one owner through offer, budget rollback and interrupted acknowledgment`, async (t) => {
     const f = await setup(t);
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, f.worker.id);
     const heartbeat = {
       ticket_id: f.ticket.id,
       claim_token: f.claimed.claim.token,
@@ -171,6 +173,7 @@ export function registerHandoffContractTests(name: string, factory: () => Promis
       hasCode('CONTEXT_TOO_LARGE'),
     );
     assert.deepEqual(await f.storage.get('claims', f.ticket.id), before);
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, f.worker.id);
     const receipts = await f.storage.find('receipts', {
       where: { actor_id: f.other.id, project_id: f.project.id },
     });
@@ -180,6 +183,7 @@ export function registerHandoffContractTests(name: string, factory: () => Promis
     const taken = await f.acknowledge(offered.checkpoint.id, { idempotency_key: key });
     assert.notEqual(taken.claim.token, f.claimed.claim.token);
     assert.equal(taken.claim.actor_id, f.other.id);
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, f.other.id);
     assert.equal(taken.handoff.checkpoint_id, offered.checkpoint.id);
     assert.ok(countReferenceTokens(serializeSuccessEnvelope(taken)) <= 1600);
     assert.equal(taken.context.ticket.description, f.ticket.description);
@@ -310,6 +314,133 @@ export function registerHandoffContractTests(name: string, factory: () => Promis
       f.storage.transaction(f.project.id, (tx) => tx.remove('claim_handoffs', generation.id)),
       hasCode('IMMUTABLE_HANDOFF'),
     );
+  });
+
+  it(`${name} handoff: leaves shared-pool tickets open to another worker after release`, async (t) => {
+    const f = await setup(t, false, false);
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, null);
+    await f.source.call('work_release', {
+      ticket_id: f.ticket.id,
+      claim_token: f.claimed.claim.token,
+      reason: 'Available.',
+    });
+    const claim = await f.recipient.call('work_claim', { ticket_id: f.ticket.id });
+    assert.equal(claim.claim.actor_id, f.other.id);
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, null);
+  });
+
+  it(`${name} handoff: retains automatic assignment provenance through release, reclaim and long histories`, async (t) => {
+    const f = await setup(t);
+    await f.source.call('work_release', {
+      ticket_id: f.ticket.id,
+      claim_token: f.claimed.claim.token,
+      reason: 'Resume later.',
+    });
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, f.worker.id);
+    await assert.rejects(
+      f.recipient.call('work_claim', { ticket_id: f.ticket.id }),
+      hasCode('NOT_CLAIMABLE'),
+    );
+    const reclaimed = await f.source.call('work_claim', { ticket_id: f.ticket.id });
+    for (let i = 0; i < 105; i++) {
+      await f.source.call('ticket_note', { ticket_id: f.ticket.id, body: `Unrelated note ${i}` });
+      const current = (await f.storage.get('tickets', f.ticket.id))!;
+      await f.call(f.worker.id, 'ticket_update', {
+        ticket_id: f.ticket.id,
+        expected_revision: current.revision,
+        priority: (i % 2) + 1,
+      });
+    }
+    const restarted = await f.connect(f.worker.id, await f.listen(createApplication(f.options)));
+    const offered = await restarted.call('ticket_checkpoint', {
+      ticket_id: f.ticket.id,
+      claim_token: reclaimed.claim.token,
+      progress: 'Resume preserved ownership.',
+      remaining: ['Complete the preserved responsibility.'],
+      handoff: { recipient_id: f.other.id, workspace_id: 'resumed-workspace', commit: 'a'.repeat(40) },
+    });
+    const accepted = await f.acknowledge(offered.checkpoint.id, { max_tokens: 32768 });
+    assert.equal(accepted.claim.actor_id, f.other.id);
+    assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, f.other.id);
+  });
+
+  for (const write of [
+    'explicit',
+    'requirements',
+    'legacy_update',
+    'legacy_requirements',
+    'legacy_claim',
+  ] as const)
+    it(`${name} handoff: preserves ${write} same-actor assignment pins across reclaim`, async (t) => {
+      const f = await setup(t);
+      if (write === 'explicit' || write === 'requirements') {
+        const current = (await f.storage.get('tickets', f.ticket.id))!;
+        await f.call(f.worker.id, 'ticket_update', {
+          ticket_id: f.ticket.id,
+          expected_revision: current.revision,
+          assignee_id: f.worker.id,
+          ...(write === 'requirements' ? { title: 'Updated requirements with explicit pin' } : {}),
+        });
+      } else {
+        await f.storage.transaction(f.project.id, async (tx) => {
+          const project = (await tx.get('projects', f.project.id))!;
+          const ticket = (await tx.get('tickets', f.ticket.id))!;
+          // An older runtime can explicitly write the same actor without recording provenance.
+          ticket.assignee_id = f.worker.id;
+          ticket.revision++;
+          project.event_seq++;
+          await tx.put('tickets', ticket);
+          await tx.put('projects', project);
+          await tx.put('events', {
+            id: `${project.id}:${project.event_seq}`,
+            project_id: project.id,
+            seq: project.event_seq,
+            actor_id: f.worker.id,
+            entity_id: ticket.id,
+            type:
+              write === 'legacy_claim'
+                ? 'work.claimed'
+                : write === 'legacy_requirements'
+                  ? 'ticket.invalidated'
+                  : 'ticket.updated',
+            data: { revision: ticket.revision },
+            created_at: f.clock.now.toISOString(),
+          });
+        });
+      }
+      await assert.rejects(
+        f.offer(),
+        hasCode(write === 'requirements' ? 'CLAIM_EXPIRED' : 'ASSIGNMENT_PINNED'),
+      );
+      if (write !== 'requirements')
+        await f.source.call('work_release', {
+          ticket_id: f.ticket.id,
+          claim_token: f.claimed.claim.token,
+          reason: 'Reclaim preserves the pin.',
+        });
+      await f.source.call('work_claim', { ticket_id: f.ticket.id });
+      const claimed = (await f.storage.get('claims', f.ticket.id))!;
+      await assert.rejects(f.offer({ claim_token: claimed.token }), hasCode('ASSIGNMENT_PINNED'));
+      const current = (await f.storage.get('tickets', f.ticket.id))!;
+      await f.call(f.worker.id, 'ticket_update', {
+        ticket_id: f.ticket.id,
+        expected_revision: current.revision,
+        assignee_id: null,
+      });
+      const offered = await f.offer({ claim_token: claimed.token });
+      const accepted = await f.acknowledge(offered.checkpoint.id, { max_tokens: 32768 });
+      assert.equal(accepted.claim.actor_id, f.other.id);
+    });
+
+  it(`${name} handoff: preserves preexisting assignment without provenance`, async (t) => {
+    const f = await setup(t);
+    const ticket = await f.createTicket({ assignee_id: f.worker.id });
+    const claimed = await f.source.call('work_claim', { ticket_id: ticket.id });
+    await assert.rejects(
+      f.offer({ ticket_id: ticket.id, claim_token: claimed.claim.token }),
+      hasCode('ASSIGNMENT_PINNED'),
+    );
+    assert.equal((await f.storage.get('tickets', ticket.id))!.assignee_id, f.worker.id);
   });
 
   it(`${name} handoff: includes exact handoff material inline when the budget permits`, async (t) => {
