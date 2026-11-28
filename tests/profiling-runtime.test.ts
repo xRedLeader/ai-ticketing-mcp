@@ -190,7 +190,7 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
 `,
     );
     const results: unknown[] = [];
-    for (const enabled of ['false', 'unset', 'true', 'broken-stderr', 'quota', 'unlimited']) {
+    for (const enabled of ['false', 'unset', 'true', 'broken-stderr', 'quota', 'unlimited', 'failed-init']) {
       const env = Object.fromEntries(
         Object.entries(process.env).filter(
           ([key, value]) =>
@@ -205,8 +205,12 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
       });
       if (enabled !== 'unset') env.MCP_PROFILE_CAPTURE = enabled === 'false' ? 'false' : 'true';
       if (enabled === 'false') env.MCP_PROFILE_MAX_FILE_BYTES = 'ignored-while-disabled';
-      if (enabled === 'quota') env.MCP_PROFILE_MAX_RETAINED_BYTES = '140000000';
+      if (enabled === 'quota') env.MCP_PROFILE_MAX_RETAINED_BYTES = '68000000';
       if (enabled === 'unlimited') env.MCP_PROFILE_MAX_RETAINED_BYTES = 'unlimited';
+      if (enabled === 'failed-init') {
+        env.MCP_PROFILE_DIRECTORY = brokenDiagnostic;
+        env.MCP_PROFILE_MAX_RETAINED_BYTES = 'unlimited';
+      }
       const client = new Client({ name: 'stdio-capture-parity', version: '1.0.0' });
       const transport = new StdioClientTransport({
         command: process.execPath,
@@ -222,6 +226,10 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
         env,
         stderr: 'pipe',
       });
+      let diagnostics = '';
+      transport.stderr?.on('data', (chunk) => {
+        diagnostics += chunk.toString();
+      });
       try {
         await client.connect(transport);
         results.push({
@@ -230,6 +238,11 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
         });
       } finally {
         await client.close();
+      }
+      if (enabled === 'failed-init' || enabled === 'quota') {
+        assert.match(diagnostics, /"event":"mcp_profile_capture_unavailable"/);
+        assert.doesNotMatch(diagnostics, /"event":"mcp_profile_capture"/);
+        assert.ok(diagnostics.includes(enabled === 'quota' ? 'CAPTURE_QUOTA' : 'INITIALIZATION_FAILED'));
       }
       if (enabled === 'false' || enabled === 'unset')
         await assert.rejects(readdir(captures), { code: 'ENOENT' });

@@ -43,11 +43,7 @@ async function input() {
     values['input-file'] ? await readFile(values['input-file'], 'utf8') : (values.input ?? '{}'),
   );
 }
-async function capture(env: NodeJS.ProcessEnv) {
-  const enabled = env.MCP_PROFILE_CAPTURE ?? 'false';
-  ensure(['true', 'false'].includes(enabled), 'INVALID_CONFIG', 'MCP_PROFILE_CAPTURE must be true or false.');
-  if (enabled === 'false') return undefined;
-  const { createManagedProfileRecorder, createProfileRecorder } = await import('./profiling.js');
+function captureSettings(env: NodeJS.ProcessEnv) {
   const number = (key: string) => {
     if (env[key] === undefined) return undefined;
     const value = Number(env[key]);
@@ -62,19 +58,42 @@ async function capture(env: NodeJS.ProcessEnv) {
     maxFiles: number('MCP_PROFILE_MAX_FILES'),
     maxQueueBytes: number('MCP_PROFILE_MAX_QUEUE_BYTES'),
   };
+  return {
+    options,
+    quota:
+      env.MCP_PROFILE_MAX_RETAINED_BYTES === 'unlimited'
+        ? null
+        : (number('MCP_PROFILE_MAX_RETAINED_BYTES') ?? 512 * 1024 * 1024),
+  };
+}
+async function capture(env: NodeJS.ProcessEnv) {
+  const enabled = env.MCP_PROFILE_CAPTURE ?? 'false';
+  ensure(['true', 'false'].includes(enabled), 'INVALID_CONFIG', 'MCP_PROFILE_CAPTURE must be true or false.');
+  if (enabled === 'false') return undefined;
+  const { createManagedProfileRecorder, createProfileRecorder } = await import('./profiling.js');
+  const { options, quota } = captureSettings(env);
+  let reason = 'INITIALIZATION_FAILED';
   const recorder = await (
-    env.MCP_PROFILE_MAX_RETAINED_BYTES === 'unlimited'
-      ? createProfileRecorder(options)
-      : createManagedProfileRecorder(options, number('MCP_PROFILE_MAX_RETAINED_BYTES') ?? 512 * 1024 * 1024)
-  ).catch(() => undefined);
+    quota === null ? createProfileRecorder(options) : createManagedProfileRecorder(options, quota)
+  ).catch((error: unknown) => {
+    if (
+      error instanceof Error &&
+      /^(CAPTURE_QUOTA|CAPTURE_DISK_SPACE|CAPTURE_ADMISSION_BUSY|INVALID_CAPTURE_MANIFEST|INVALID_CAPTURE_DIRECTORY)$/.test(
+        error.message,
+      )
+    )
+      reason = error.message;
+    return undefined;
+  });
   try {
     write(
       2,
       JSON.stringify(
-        recorder
+        recorder && !recorder.metrics.profile_capture_errors
           ? { event: 'mcp_profile_capture', directory: recorder.runDirectory, raw_payloads: true }
           : {
               event: 'mcp_profile_capture_unavailable',
+              reason,
               message: 'Check the capture directory, quota, or admission lock.',
             },
       ) + '\n',
@@ -86,7 +105,7 @@ async function capture(env: NodeJS.ProcessEnv) {
 async function main() {
   if (command === 'help') {
     process.stdout.write(
-      `ai-ticketing commands:\n  migrate                 Apply migrations and prepare the configured search profile\n  actor --issuer --subject --name --kind [--admin]   Register an identity (trusted operator)\n  call --actor ID --operation NAME --input-file FILE   Execute as a trusted local operator\n  call --url URL --token-env ACCESS_TOKEN --operation NAME --input-file FILE   Authenticated remote call\n  serve                   Serve authenticated HTTP MCP\n  stdio [--profile NAME]  Local MCP; worker (default), executor, planner, reviewer, researcher, full (actor required outside SQLite)\n  worker [--once]          Process durable indexing and configured webhook deliveries\n  reindex --actor ID --project ID   Rebuild project search indexes\n  inspect --actor ID --project ID   Inspect project and queue metrics\n  profile-report --input DIR --output FILE   Analyze captured MCP traffic offline\n\nUse --sqlite PATH for local storage; SQLite stdio initializes its agent and indexing automatically.\nUse --input JSON instead of --input-file for short inputs. Secrets belong in environment variables.\nSet MCP_PROFILE_CAPTURE=true to opt in to sensitive local diagnostic capture. Raw payloads stay local without model-visible output.\n`,
+      `ai-ticketing commands:\n  migrate                 Apply migrations and prepare the configured search profile\n  actor --issuer --subject --name --kind [--admin]   Register an identity (trusted operator)\n  call --actor ID --operation NAME --input-file FILE   Execute as a trusted local operator\n  call --url URL --token-env ACCESS_TOKEN --operation NAME --input-file FILE   Authenticated remote call\n  serve                   Serve authenticated HTTP MCP\n  stdio [--profile NAME]  Local MCP; worker (default), executor, planner, reviewer, researcher, full (actor required outside SQLite)\n  worker [--once]          Process durable indexing and configured webhook deliveries\n  reindex --actor ID --project ID   Rebuild project search indexes\n  inspect --actor ID --project ID   Inspect project and queue metrics\n  profile-capacity         Check shared capture quota and disk headroom (read-only)\n  profile-report --input DIR --output FILE   Analyze captured MCP traffic offline\n\nUse --sqlite PATH for local storage; SQLite stdio initializes its agent and indexing automatically.\nUse --input JSON instead of --input-file for short inputs. Secrets belong in environment variables.\nSet MCP_PROFILE_CAPTURE=true to opt in to sensitive local diagnostic capture. Raw payloads stay local without model-visible output.\n`,
     );
     return;
   }
@@ -101,6 +120,29 @@ async function main() {
     await writeFile(values.output, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
     print({ report: values.output, complete: report.complete });
     if (!report.complete) process.exitCode = 2;
+    return;
+  }
+  if (command === 'profile-capacity') {
+    if ((process.env.MCP_PROFILE_CAPTURE ?? 'false') === 'false') {
+      print({ enabled: false, ready: false, reason: 'CAPTURE_DISABLED' });
+      process.exitCode = 2;
+      return;
+    }
+    ensure(
+      process.env.MCP_PROFILE_CAPTURE === 'true',
+      'INVALID_CONFIG',
+      'MCP_PROFILE_CAPTURE must be true or false.',
+    );
+    const { profileCapacity } = await import('./profiling.js');
+    const { options, quota } = captureSettings(process.env);
+    const result = await profileCapacity(options, quota).catch(() => {
+      throw new DomainError(
+        'CAPTURE_INSPECTION_FAILED',
+        'Check capture manifests and filesystem access. Retry if a run is rotating or being archived.',
+      );
+    });
+    print({ enabled: true, ...result });
+    if (!result.ready) process.exitCode = 2;
     return;
   }
   if (command === 'call' && values.url) {
