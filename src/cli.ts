@@ -248,7 +248,7 @@ async function main() {
     }
     if (command === 'stdio') {
       if (runtimeEnv.STORAGE_ADAPTER === 'sqlite') {
-        await app.storage.migrate();
+        await app.storage.migrate('startup');
         if (!actorId)
           actorId = await app.storage.transaction('catalog', async (tx) => {
             const previous = (

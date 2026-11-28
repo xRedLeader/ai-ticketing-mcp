@@ -661,6 +661,8 @@ export interface Reader {
   find<K extends Table>(table: K, query?: Query<Tables[K]>): Promise<Tables[K][]>;
 }
 export interface Transaction extends Reader {
+  /** Current automatic assignment provenance, including legacy same-actor pins. */
+  automaticallyAssigned?(ticket: Ticket): Promise<boolean>;
   /** Serialize only reference writers/retrieval (shared) with operator retirement (exclusive). */
   lockArtifactReferences?(exclusive?: boolean): Promise<void>;
   /** Exact live-work and conservative stored evidence/memory reference checks, without materialization. */
@@ -708,7 +710,7 @@ export interface StorageAdapter extends Reader {
     indexing_lag_seconds: number;
     indexing_failed?: number;
   }>;
-  migrate(): Promise<void>;
+  migrate(mode?: 'controlled' | 'startup'): Promise<void>;
   health(): Promise<void>;
   close(): Promise<void>;
 }

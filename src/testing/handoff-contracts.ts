@@ -364,6 +364,50 @@ export function registerHandoffContractTests(name: string, factory: () => Promis
     assert.equal((await f.storage.get('tickets', f.ticket.id))!.assignee_id, f.other.id);
   });
 
+  it(`${name} handoff: 9,999, 10,000 and 10,001 later updates preserve reclaim and the oldest pin`, async (t) => {
+    const f = await setup(t);
+    const pinned = await f.createTicket();
+    const manual = await f.source.call('work_claim', { ticket_id: pinned.id });
+    const created = f.clock.now.toISOString();
+    const seed = (count: number, pin: boolean) =>
+      f.storage.transaction(f.project.id, async (tx) => {
+        const project = (await tx.get('projects', f.project.id))!;
+        for (const ticket of [f.ticket, pinned]) {
+          for (let i = 0; i < count; i++) {
+            project.event_seq++;
+            await tx.put('events', {
+              id: `${project.id}:${project.event_seq}`,
+              project_id: project.id,
+              entity_id: ticket.id,
+              actor_id: f.worker.id,
+              seq: project.event_seq,
+              created_at: created,
+              type: 'ticket.updated',
+              data: pin && i === 0 && ticket.id === pinned.id ? {} : { assignment_unchanged: true },
+            });
+          }
+        }
+        await tx.put('projects', project);
+      });
+    for (const count of [9999, 1, 1]) {
+      await seed(count, count === 9999);
+      await f.offer();
+      await assert.rejects(
+        f.offer({ ticket_id: pinned.id, claim_token: manual.claim.token }),
+        hasCode('ASSIGNMENT_PINNED'),
+      );
+    }
+    await f.source.call('work_release', {
+      ticket_id: f.ticket.id,
+      claim_token: f.claimed.claim.token,
+      reason: 'Resume',
+    });
+    const reclaimed = await f.source.call('work_claim', { ticket_id: f.ticket.id });
+    const offered = await f.offer({ claim_token: reclaimed.claim.token });
+    const taken = await f.acknowledge(offered.checkpoint.id);
+    assert.equal(taken.claim.actor_id, f.other.id);
+  });
+
   for (const write of [
     'explicit',
     'requirements',

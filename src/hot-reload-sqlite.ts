@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 export type SqliteMigrations = readonly Readonly<{ name: string; bytes: string }>[];
 const manifestTable = '_mcp_hot_reload_migrations';
 const manifestSql = `CREATE TABLE "${manifestTable}"(name TEXT PRIMARY KEY,sha256 TEXT NOT NULL)`;
+const baselineTable = '_mcp_hot_reload_controlled_baseline';
 const checksum = (migration: SqliteMigrations[number]) =>
   createHash('sha256').update(Buffer.from(migration.bytes, 'base64')).digest('hex');
 
@@ -21,8 +22,10 @@ export async function readSqliteMigrations(entry: string): Promise<SqliteMigrati
   for (const name of names) {
     const file = await open(join(directory, name), 'r');
     try {
-      if (!(await file.stat()).isFile()) throw new Error(`SQLite migration is not a file: ${name}`);
-      const bytes = Buffer.alloc(1_048_577);
+      const stat = await file.stat();
+      if (!stat.isFile()) throw new Error(`SQLite migration is not a file: ${name}`);
+      if (stat.size > 1_048_576) throw new Error('SQLite migrations exceed the hot reload size limit.');
+      const bytes = Buffer.alloc(stat.size + 1);
       let length = 0;
       while (length < bytes.length) {
         const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
@@ -30,6 +33,7 @@ export async function readSqliteMigrations(entry: string): Promise<SqliteMigrati
         length += bytesRead;
       }
       total += length;
+      if (length !== stat.size) throw new Error(`SQLite migration changed during read: ${name}`);
       if (length > 1_048_576 || total > 16_777_216)
         throw new Error('SQLite migrations exceed the hot reload size limit.');
       const content = bytes.subarray(0, length);
@@ -74,6 +78,7 @@ function expansionSql(migration: SqliteMigrations[number]): string {
     if (
       name === 'schema_migrations' ||
       name === manifestTable ||
+      name === baselineTable ||
       name.startsWith('sqlite_') ||
       name.startsWith('search_')
     )
@@ -136,6 +141,16 @@ function appliedHistory(db: DatabaseSync, previous: SqliteMigrations, next: Sqli
     reject();
   if (applied.length !== history.length || applied.some((row, index) => row.name !== history[index]!.name))
     reject();
+  if (db.prepare('SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE').get(baselineTable)) {
+    const floor = db.prepare(`SELECT name FROM "${baselineTable}"`).all();
+    if (
+      !metadata ||
+      floor.length !== 1 ||
+      !next.some((m) => m.name === floor[0]!.name) ||
+      !history.some((m) => m.name === floor[0]!.name)
+    )
+      reject();
+  }
   const matches = (migrations: SqliteMigrations) => {
     for (let index = 0; index < Math.min(migrations.length, history.length); index++)
       if (
@@ -150,6 +165,85 @@ function appliedHistory(db: DatabaseSync, previous: SqliteMigrations, next: Sqli
   return { history, recorded: Boolean(metadata) };
 }
 
+function applyMigration(
+  db: DatabaseSync,
+  migration: SqliteMigrations[number],
+  sql: string,
+  recorded: boolean,
+) {
+  db.exec(sql);
+  db.prepare('INSERT INTO schema_migrations(name,applied_at) VALUES(?,?)').run(
+    migration.name,
+    new Date().toISOString(),
+  );
+  if (recorded)
+    db.prepare(`INSERT INTO "${manifestTable}"(name,sha256) VALUES(?,?)`).run(
+      migration.name,
+      checksum(migration),
+    );
+}
+
+/** The caller holds BEGIN IMMEDIATE across history validation, DDL and both ledger writes. */
+export function migrateSqlite(
+  db: DatabaseSync,
+  migrations: SqliteMigrations,
+  mode: 'controlled' | 'startup',
+) {
+  db.exec('CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY,applied_at TEXT NOT NULL)');
+  const recorded = !!db.prepare('SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE').get(manifestTable);
+  let pending: SqliteMigrations;
+  let expansionOnly = recorded && mode === 'startup';
+  if (recorded) {
+    const { history } = appliedHistory(db, [], migrations);
+    if (mode === 'controlled' && history.length > migrations.length)
+      throw new Error('Controlled migration requires a release containing the complete applied history.');
+    pending = migrations.slice(history.length);
+  } else {
+    if (db.prepare('SELECT 1 FROM sqlite_schema WHERE name=? COLLATE NOCASE').get(baselineTable))
+      throw new Error('Missing SQLite checksum history for controlled baseline.');
+    // Older installations can have either supported filename ordering and have no byte provenance.
+    const names = new Set(
+      db
+        .prepare('SELECT name FROM schema_migrations')
+        .all()
+        .map((row) => row.name),
+    );
+    expansionOnly = names.size > 0 && mode === 'startup';
+    if (
+      mode === 'startup' &&
+      !names.size &&
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_schema WHERE type='table' AND name<>'schema_migrations' AND name NOT GLOB 'sqlite_*' LIMIT 1",
+        )
+        .get()
+    )
+      throw new Error('Existing SQLite schema has no migration history; controlled upgrade required.');
+    if ([...names].some((name) => !migrations.some((m) => m.name === name)))
+      throw new Error('Unknown applied SQLite migration; select the trusted release before upgrading.');
+    pending = migrations.filter((m) => !names.has(m.name));
+  }
+  for (const migration of pending) {
+    const sql = expansionOnly
+      ? expansionSql(migration)
+      : Buffer.from(migration.bytes, 'base64').toString('utf8');
+    applyMigration(db, migration, sql, recorded);
+    if (recorded && mode === 'controlled') {
+      try {
+        expansionSql(migration);
+      } catch {
+        // A future relay with a shorter trusted prefix cannot infer whether this DDL was reversible.
+        db.exec(
+          `CREATE TABLE IF NOT EXISTS "${baselineTable}"(id INTEGER PRIMARY KEY CHECK(id=1),name TEXT NOT NULL)`,
+        );
+        db.prepare(
+          `INSERT INTO "${baselineTable}" VALUES(1,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name`,
+        ).run(migration.name);
+      }
+    }
+  }
+}
+
 function applyExpansion(db: DatabaseSync, previous: SqliteMigrations, next: SqliteMigrations) {
   const { history, recorded } = appliedHistory(db, previous, next);
   if (next.length <= history.length) return;
@@ -158,17 +252,8 @@ function applyExpansion(db: DatabaseSync, previous: SqliteMigrations, next: Sqli
     for (const row of history)
       db.prepare(`INSERT INTO "${manifestTable}"(name,sha256) VALUES(?,?)`).run(row.name!, row.sha256!);
   }
-  for (const migration of next.slice(history.length)) {
-    db.exec(expansionSql(migration));
-    db.prepare('INSERT INTO schema_migrations(name,applied_at) VALUES(?,?)').run(
-      migration.name,
-      new Date().toISOString(),
-    );
-    db.prepare(`INSERT INTO "${manifestTable}"(name,sha256) VALUES(?,?)`).run(
-      migration.name,
-      checksum(migration),
-    );
-  }
+  for (const migration of next.slice(history.length))
+    applyMigration(db, migration, expansionSql(migration), true);
 }
 
 async function applyLive(filename: string, previous: SqliteMigrations, next: SqliteMigrations) {

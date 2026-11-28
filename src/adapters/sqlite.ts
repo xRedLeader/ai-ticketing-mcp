@@ -1,6 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync, realpathSync, existsSync, openSync, closeSync } from 'node:fs';
-import { readFile, readdir } from 'node:fs/promises';
+import { migrateSqlite, readSqliteMigrations } from '../hot-reload-sqlite.js';
 import { resolve, dirname, basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -541,6 +541,22 @@ function repository(db: DatabaseSync): Transaction {
         .all(...values, query.limit ?? 1000, query.offset ?? 0)
         .map(decode) as unknown as Tables[K][];
     },
+    async automaticallyAssigned(ticket) {
+      const row = db
+        .prepare(
+          `SELECT type,actor_id,json_extract(data,'$.auto_assignee_id') AS assignee
+        FROM events WHERE project_id=? AND entity_id=? AND
+        (type IN ('work.claimed','ticket.assigned') OR
+         (type IN ('ticket.updated','ticket.invalidated') AND json_type(data,'$.assignment_unchanged') IS NOT 'true'))
+        ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(ticket.project_id, ticket.id);
+      return (
+        row?.type === 'work.claimed' &&
+        row.actor_id === ticket.assignee_id &&
+        row.assignee === ticket.assignee_id
+      );
+    },
     async unansweredQuestions(projectId, ticketId, blocking, limit, offset) {
       page(limit, offset);
       return db
@@ -851,16 +867,11 @@ class SqliteStorage extends Handle implements StorageAdapter {
     );
     return reading;
   }
-  async migrate() {
+  async migrate(mode: 'controlled' | 'startup' = 'controlled') {
     this.open();
+    const migrations = await readSqliteMigrations(fileURLToPath(new URL('../cli.js', import.meta.url)));
     await write(this.shared, async (db) => {
-      db.exec('CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY,applied_at TEXT NOT NULL)');
-      const directory = fileURLToPath(new URL('../../migrations/sqlite/', import.meta.url));
-      for (const name of (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort()) {
-        if (db.prepare('SELECT 1 FROM schema_migrations WHERE name=?').get(name)) continue;
-        db.exec(await readFile(join(directory, name), 'utf8'));
-        db.prepare('INSERT INTO schema_migrations VALUES(?,?)').run(name, new Date().toISOString());
-      }
+      migrateSqlite(db, migrations, mode);
     });
   }
   async leaseJobs(limit: number, leaseMs: number): Promise<Job[]> {

@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { test, type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { migrateSqlite, readSqliteMigrations } from '../src/hot-reload-sqlite.js';
 
 const entry = fileURLToPath(new URL('../src/stdio-hot-reload.ts', import.meta.url));
 const exec = promisify(execFile);
@@ -205,6 +206,7 @@ createInterface({input:process.stdin}).on('line', line=>{
     }
   };
   return {
+    database,
     build,
     call,
     connect,
@@ -288,6 +290,37 @@ test('does not expand live SQLite until shadow discovery passes, even on a fresh
   await f.select(base);
   assert.equal(await f.call('after-binary-rollback'), 'base');
   assert(f.tableExists('accepted'));
+});
+
+test('a controlled upgrade after a live expansion can become the trusted base for the next relay selection', async (t) => {
+  const f = await fixture(t, {}, false, true);
+  const initial = await f.build('base');
+  const options = { expansion: 'CREATE TABLE parent(id TEXT PRIMARY KEY);' };
+  const expanded = await f.build('expanded', options);
+  await f.connect(initial);
+  await f.select(expanded);
+  assert.equal(await f.call('expand'), 'expanded');
+  await f.client.close();
+  const controlled = await f.build('controlled', options);
+  const next = await f.build('candidate', options);
+  for (const path of [controlled, next])
+    await writeFile(
+      join(path, '../../migrations/sqlite/003.sql'),
+      'CREATE TABLE child(parent TEXT REFERENCES parent(id));',
+    );
+  await writeFile(join(next, '../../migrations/sqlite/004.sql'), 'ALTER TABLE child ADD COLUMN hint TEXT;');
+  const db = new DatabaseSync(f.database);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    migrateSqlite(db, await readSqliteMigrations(controlled), 'controlled');
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+  await f.connect(controlled);
+  await f.select(next);
+  assert.equal(await f.call('after-controlled-upgrade'), 'candidate');
+  assert.match(f.diagnostics(), /mcp_relay_switched/);
 });
 
 test('reopens the trusted base if its backend disconnects before tool discovery', async (t) => {

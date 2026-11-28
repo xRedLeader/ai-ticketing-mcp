@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import {
+  migrateSqlite,
   prepareSqliteReload,
   readSqliteMigrations,
   type SqliteMigrations,
@@ -62,6 +63,77 @@ test('rejects edited, reordered and inserted migration history', async (t) => {
     [migration('002.sql', initial), ...previous],
   ])
     await assert.rejects(prepareSqliteReload(previous, candidate, filename), /history changed/);
+});
+
+test('implicit startup refuses uncontrolled DDL and a nonempty schema missing its history', async (t) => {
+  const { live } = await database(t);
+  const controlled = next('CREATE INDEX legacy_body ON legacy(body);');
+  assert.throws(() => migrateSqlite(live, controlled, 'startup'), /controlled upgrade/);
+  live.exec('DELETE FROM schema_migrations');
+  assert.throws(() => migrateSqlite(live, controlled, 'startup'), /no migration history/);
+  assert.equal(live.prepare("SELECT 1 FROM sqlite_schema WHERE name='legacy_body'").get(), undefined);
+});
+
+test('controlled DDL advances both ledgers atomically and permits a subsequent relay expansion', async (t) => {
+  const { live, filename } = await database(t);
+  const expanded = next('ALTER TABLE legacy ADD COLUMN extra TEXT;');
+  const controlled = [
+    ...expanded,
+    migration(
+      '003.sql',
+      'CREATE TABLE children(parent TEXT NOT NULL REFERENCES legacy(id), n INTEGER CHECK(n>0));',
+    ),
+  ];
+  const migrate = (files: SqliteMigrations, mode: 'controlled' | 'startup') => {
+    live.exec('BEGIN IMMEDIATE');
+    try {
+      migrateSqlite(live, files, mode);
+      live.exec('COMMIT');
+    } catch (error) {
+      live.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  const plan = (await prepareSqliteReload(previous, expanded, filename))!;
+  try {
+    await plan.apply();
+  } finally {
+    await plan.dispose();
+  }
+  const history = () =>
+    live.prepare('SELECT name,sha256 FROM _mcp_hot_reload_migrations ORDER BY name').all();
+  const original = history();
+  assert.throws(() => migrate(controlled, 'startup'), /controlled upgrade/);
+  assert.throws(
+    () => migrate([...controlled, migration('004.sql', 'CREATE TABLE children(id TEXT);')], 'controlled'),
+    /already exists/,
+  );
+  assert.deepEqual(history(), original);
+  assert.equal(live.prepare("SELECT 1 FROM sqlite_schema WHERE name='children'").get(), undefined);
+  for (const sql of [
+    "DELETE FROM _mcp_hot_reload_migrations WHERE name='002.sql'",
+    "UPDATE _mcp_hot_reload_migrations SET sha256=lower(hex(zeroblob(32))) WHERE name='002.sql'",
+  ]) {
+    live.exec('SAVEPOINT corrupt');
+    live.exec(sql);
+    for (const mode of ['startup', 'controlled'] as const)
+      assert.throws(() => migrateSqlite(live, controlled, mode), /conflicting/);
+    live.exec('ROLLBACK TO corrupt; RELEASE corrupt');
+  }
+  migrate(controlled, 'controlled');
+  migrate(controlled, 'controlled');
+  assert.deepEqual(history().slice(0, 2), original);
+  assert.equal(history().length, 3);
+  assert.throws(() => migrate(expanded, 'startup'), /conflicting/);
+  await assert.rejects(prepareSqliteReload(expanded, expanded, filename), /conflicting/);
+  const final = [...controlled, migration('004.sql', 'ALTER TABLE children ADD COLUMN extra TEXT;')];
+  const relay = (await prepareSqliteReload(controlled, final, filename))!;
+  try {
+    await relay.apply();
+  } finally {
+    await relay.dispose();
+  }
+  assert.equal(await prepareSqliteReload(final, final, filename), undefined);
 });
 
 test('unchanged history and validated prefix rollback need no probe', async (t) => {
