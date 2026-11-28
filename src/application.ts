@@ -87,6 +87,7 @@ export interface ApplicationOptions {
   now?: () => Date;
   countReferenceTokens?: (text: string) => number;
   referenceTokenMetrics?: boolean;
+  autoAssignProjects?: readonly string[];
   github?: GitHubConfiguration & { provider: GitHubProvider };
   webhook?: WebhookTarget;
   executionRecipes?: readonly ExecutionRecipeRegistration[];
@@ -158,6 +159,7 @@ export class Application {
   private now: () => Date;
   private countTokens: (text: string) => number;
   private referenceTokenMetrics: boolean;
+  private readonly autoAssignProjects: ReadonlySet<string>;
   private readonly github?: GitHubConfiguration & { provider: GitHubProvider };
   private readonly webhook?: WebhookTarget;
   private readonly executionRecipes = new Map<string, ExecutionRecipeRegistration>();
@@ -176,6 +178,13 @@ export class Application {
     token_accounting_failures: 0,
   };
   constructor(options: ApplicationOptions) {
+    const projects = options.autoAssignProjects ?? [];
+    ensure(
+      projects.every((id) => uuid.test(id) || (id === '*' && projects.length === 1)),
+      'INVALID_CONFIG',
+      'CLAIM_AUTO_ASSIGN_PROJECTS requires comma-separated project UUIDs or *.',
+    );
+    this.autoAssignProjects = new Set(projects.map((id) => id.toLowerCase()));
     for (const recipe of options.executionRecipes ?? []) {
       ensure(
         /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(recipe.id) &&
@@ -1315,12 +1324,46 @@ export class Application {
       'Resolve active registered execution before handing off responsibility.',
     );
   }
+  private async autoAssigned(reader: Reader, ticket: Ticket) {
+    if (!ticket.assignee_id) return false;
+    const [claim] = await reader.find('events', {
+      where: { project_id: ticket.project_id, entity_id: ticket.id, type: 'work.claimed' },
+      order: [{ field: 'seq', direction: 'desc' }],
+      limit: 1,
+    });
+    if (claim?.actor_id !== ticket.assignee_id || claim.data.auto_assignee_id !== ticket.assignee_id)
+      return false;
+    for (let offset = 0; offset < 10000; offset += 100) {
+      const writes = await reader.find('events', {
+        where: {
+          project_id: ticket.project_id,
+          entity_id: ticket.id,
+          type: { in: ['ticket.assigned', 'ticket.updated', 'ticket.invalidated'] },
+          seq: { gt: claim.seq },
+        },
+        order: [{ field: 'seq', direction: 'desc' }],
+        limit: 100,
+        offset,
+      });
+      // Older runtimes do not distinguish explicit same-actor assignment writes.
+      if (
+        writes.some((event) => event.type === 'ticket.assigned' || event.data.assignment_unchanged !== true)
+      )
+        return false;
+      if (writes.length < 100) return true;
+    }
+    throw new DomainError(
+      'ASSIGNMENT_HISTORY_LIMIT',
+      'Assignment provenance exceeds 10,000 updates. Explicitly clear the assignment and reclaim before handing off.',
+    );
+  }
   private async acceptHandoff(
     tx: Transaction,
     project: Project,
     ticket: Ticket,
     actor: Actor,
     checkpointId: string,
+    automaticAssignee: boolean,
   ) {
     const offer = await tx.get('claim_handoffs', checkpointId);
     const claim = await tx.get('claims', ticket.id);
@@ -1349,6 +1392,14 @@ export class Application {
     await this.access(tx, await this.actor(offer.source_actor_id, tx), project.id, ['contributor', 'admin']);
     await this.transferable(tx, ticket);
     await this.handoffReferences(tx, ticket, checkpoint.metadata.references as string[]);
+    if (ticket.assignee_id && ticket.assignee_id !== actor.id) {
+      ensure(
+        ticket.assignee_id === offer.source_actor_id && automaticAssignee,
+        'ASSIGNMENT_PINNED',
+        'Clear or resolve the explicit assignment before acknowledging a handoff.',
+      );
+      ticket.assignee_id = actor.id;
+    }
     await tx.remove('claims', ticket.id);
     return { checkpoint_id: checkpointId, source_actor_id: offer.source_actor_id };
   }
@@ -3230,6 +3281,7 @@ export class Application {
       await this.event(tx, project, actor, 'ticket.invalidated', current.id, {
         reason,
         revision: current.revision,
+        assignment_unchanged: true,
       });
       for (const edge of await tx.find('links', {
         where: { project_id: project.id, source_id: current.id, kind: 'blocks' },
@@ -3966,8 +4018,19 @@ export class Application {
               ? 'No eligible work matches registered capabilities. Select a ticket_id to retrieve its exact execution mismatch.'
               : 'No eligible work is currently available.',
           );
+          const assignOnClaim =
+            !research && (this.autoAssignProjects.has('*') || this.autoAssignProjects.has(project.id));
+          const automaticAssignee =
+            !research && (ticket.assignee_id ? await this.autoAssigned(tx, ticket) : assignOnClaim);
           const handoff = claimInput.handoff_checkpoint_id
-            ? await this.acceptHandoff(tx, project, ticket, actor, claimInput.handoff_checkpoint_id)
+            ? await this.acceptHandoff(
+                tx,
+                project,
+                ticket,
+                actor,
+                claimInput.handoff_checkpoint_id,
+                automaticAssignee,
+              )
             : undefined;
           const matched = this.matchClient(project, ticket, actor, claimInput.client_id);
           ensure(
@@ -4018,9 +4081,13 @@ export class Application {
             ...(matched.selection ? { execution: matched.selection } : {}),
           };
           await tx.put('claims', claim);
+          if (assignOnClaim) ticket.assignee_id ??= actor.id;
           ticket.status = 'in_progress';
           await this.touch(tx, ticket);
-          await this.event(tx, project, actor, 'work.claimed', ticket.id, { expires_at: claim.expires_at });
+          await this.event(tx, project, actor, 'work.claimed', ticket.id, {
+            expires_at: claim.expires_at,
+            auto_assignee_id: automaticAssignee ? ticket.assignee_id : null,
+          });
           const receipt = this.result('work_claim', {
             ticket,
             claim,
@@ -4281,6 +4348,10 @@ export class Application {
         if (input.criteria)
           requirementsChanged =
             (await this.replaceCriteria(tx, ticket, input.criteria)) || requirementsChanged;
+        if (input.assignee_id !== undefined)
+          await this.event(tx, project, actor, 'ticket.assigned', ticket.id, {
+            assignee_id: input.assignee_id,
+          });
         // Reassignment revokes a live claim held by anyone other than the new assignee.
         if (ticket.assignee_id && !requirementsChanged) {
           const claim = await tx.get('claims', ticket.id);
@@ -4293,7 +4364,10 @@ export class Application {
           await this.invalidate(tx, project, actor, ticket, 'Ticket requirements changed.');
         else {
           await this.touch(tx, ticket);
-          await this.event(tx, project, actor, 'ticket.updated', ticket.id, { revision: ticket.revision });
+          await this.event(tx, project, actor, 'ticket.updated', ticket.id, {
+            revision: ticket.revision,
+            assignment_unchanged: true,
+          });
         }
         if (oldParent && oldParent !== ticket.parent_id)
           await this.invalidate(
@@ -4348,7 +4422,9 @@ export class Application {
             'Handoff requires a different recipient.',
           );
           ensure(
-            !ticket.assignee_id || ticket.assignee_id === input.handoff.recipient_id,
+            !ticket.assignee_id ||
+              ticket.assignee_id === input.handoff.recipient_id ||
+              (ticket.assignee_id === actor.id && (await this.autoAssigned(tx, ticket))),
             'ASSIGNMENT_PINNED',
             'Clear or resolve the explicit assignment before offering a handoff.',
           );

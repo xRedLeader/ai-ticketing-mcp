@@ -47,7 +47,7 @@ async function capture(env: NodeJS.ProcessEnv) {
   const enabled = env.MCP_PROFILE_CAPTURE ?? 'false';
   ensure(['true', 'false'].includes(enabled), 'INVALID_CONFIG', 'MCP_PROFILE_CAPTURE must be true or false.');
   if (enabled === 'false') return undefined;
-  const { createManagedProfileRecorder } = await import('./profiling.js');
+  const { createManagedProfileRecorder, createProfileRecorder } = await import('./profiling.js');
   const number = (key: string) => {
     if (env[key] === undefined) return undefined;
     const value = Number(env[key]);
@@ -62,8 +62,11 @@ async function capture(env: NodeJS.ProcessEnv) {
     maxFiles: number('MCP_PROFILE_MAX_FILES'),
     maxQueueBytes: number('MCP_PROFILE_MAX_QUEUE_BYTES'),
   };
-  const maxRetainedBytes = number('MCP_PROFILE_MAX_RETAINED_BYTES') ?? 512 * 1024 * 1024;
-  const recorder = await createManagedProfileRecorder(options, maxRetainedBytes).catch(() => undefined);
+  const recorder = await (
+    env.MCP_PROFILE_MAX_RETAINED_BYTES === 'unlimited'
+      ? createProfileRecorder(options)
+      : createManagedProfileRecorder(options, number('MCP_PROFILE_MAX_RETAINED_BYTES') ?? 512 * 1024 * 1024)
+  ).catch(() => undefined);
   try {
     write(
       2,

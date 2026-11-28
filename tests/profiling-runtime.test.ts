@@ -190,7 +190,7 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
 `,
     );
     const results: unknown[] = [];
-    for (const enabled of ['false', 'unset', 'true', 'broken-stderr', 'quota']) {
+    for (const enabled of ['false', 'unset', 'true', 'broken-stderr', 'quota', 'unlimited']) {
       const env = Object.fromEntries(
         Object.entries(process.env).filter(
           ([key, value]) =>
@@ -206,6 +206,7 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
       if (enabled !== 'unset') env.MCP_PROFILE_CAPTURE = enabled === 'false' ? 'false' : 'true';
       if (enabled === 'false') env.MCP_PROFILE_MAX_FILE_BYTES = 'ignored-while-disabled';
       if (enabled === 'quota') env.MCP_PROFILE_MAX_RETAINED_BYTES = '140000000';
+      if (enabled === 'unlimited') env.MCP_PROFILE_MAX_RETAINED_BYTES = 'unlimited';
       const client = new Client({ name: 'stdio-capture-parity', version: '1.0.0' });
       const transport = new StdioClientTransport({
         command: process.execPath,
@@ -235,7 +236,7 @@ process.stderr.write = () => { throw new Error('fixture broken stderr stream'); 
     }
     for (const result of results.slice(1)) assert.deepEqual(results[0], result);
     const runs = await readdir(captures);
-    assert.equal(runs.length, 2);
+    assert.equal(runs.length, 3);
     for (const run of runs) {
       const events = await records(join(captures, run));
       assert.ok(

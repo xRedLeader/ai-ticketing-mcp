@@ -2,6 +2,8 @@
 
 A handoff is a durable checkpoint offer followed by the named recipient's explicit acknowledgment. The source remains the only claim owner until acknowledgment commits. It keeps heartbeating its existing token while waiting; offering never releases ownership or gives the recipient that token.
 
+By default, claiming an unassigned ticket leaves its assignee empty, so another eligible worker can pick it up after release. To keep delivery tickets assigned across release and reclaim, set `CLAIM_AUTO_ASSIGN_PROJECTS` to comma-separated project UUIDs or `*` on every runtime serving those projects. Research claims keep their existing assignment behavior. An acknowledgment transfers a proven automatic assignment to the recipient in the same transaction as the claim. Explicit assignments, including same-actor writes, and older assignments with unknown provenance stay pinned. Clear an explicit assignment with `ticket_update` before offering it to someone else. Removing a project from the setting stops new automatic assignments; existing assignments keep their recorded provenance.
+
 The source uses the worker or full profile's existing `ticket_checkpoint`:
 
 ```json

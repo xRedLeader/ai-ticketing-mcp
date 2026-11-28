@@ -77,6 +77,9 @@ export function createRuntime(env: NodeJS.ProcessEnv = process.env) {
       ? loadExecutionRecipes(env.EXECUTION_RECIPES_FILE).metadata()
       : [],
     referenceTokenMetrics: env.REFERENCE_TOKEN_METRICS === 'true',
+    autoAssignProjects: env.CLAIM_AUTO_ASSIGN_PROJECTS?.trim()
+      ? env.CLAIM_AUTO_ASSIGN_PROJECTS.split(',').map((id) => id.trim())
+      : [],
     ...(env.EXECUTION_ARTIFACTS_DIRECTORY
       ? {
           executionArtifacts: {
