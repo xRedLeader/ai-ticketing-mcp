@@ -4,7 +4,7 @@ import { lstat, mkdir, open, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { buildReviewInput } from './review-packet.mjs';
 
@@ -85,6 +85,30 @@ export function openLedger(path) {
   return db;
 }
 
+function reviewerRoute(project, member, reviewerId) {
+  if (project?.policy !== 'independent') return 'Independent review must be enabled for this project.';
+  if (project.reviewer_actor_id !== reviewerId) return 'Select the configured reviewer with project_update.';
+  if (member?.kind !== 'agent' || !['verifier', 'admin'].includes(member.role))
+    return 'Select a registered agent with verifier or admin membership.';
+}
+
+export function checkReviewDatabase(sqlite, projectId, reviewerId) {
+  const reader = new DatabaseSync(sqlite, { readOnly: true });
+  try {
+    const row = reader
+      .prepare(
+        `SELECT p.policy,p.reviewer_actor_id,a.kind,m.role FROM projects p
+      LEFT JOIN members m ON m.project_id=p.id AND m.actor_id=?
+      LEFT JOIN actors a ON a.id=m.actor_id WHERE p.id=?`,
+      )
+      .get(reviewerId, projectId);
+    const issue = reviewerRoute(row, row, reviewerId);
+    if (issue) throw new Error(issue);
+  } finally {
+    reader.close();
+  }
+}
+
 export async function scanReviews({
   app,
   db,
@@ -98,15 +122,10 @@ export async function scanReviews({
   const execute = (name, input = {}) => app.execute(reviewerId, name, { ...projectInput, ...input });
   const stillAssigned = async () => {
     const { project, members } = await execute('project_get');
-    return (
-      project.policy === 'independent' &&
-      project.reviewer_actor_id === reviewerId &&
-      members.some(
-        (member) =>
-          member.actor_id === reviewerId &&
-          member.kind === 'agent' &&
-          ['verifier', 'admin'].includes(member.role),
-      )
+    return !reviewerRoute(
+      project,
+      members.find((member) => member.actor_id === reviewerId),
+      reviewerId,
     );
   };
   if (!(await stillAssigned())) return;
@@ -491,7 +510,14 @@ export async function modelReview(config, { detail, submission }, request = fetc
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { config: { type: 'string' }, once: { type: 'boolean' } } });
+  const { values } = parseArgs({
+    options: {
+      config: { type: 'string' },
+      project: { type: 'string' },
+      check: { type: 'boolean' },
+      once: { type: 'boolean' },
+    },
+  });
   if (!values.config) throw new Error('Pass --config with the local dispatcher JSON file.');
   const config = JSON.parse(await readFile(values.config, 'utf8'));
   if (config.reviewEvidencePreflight !== undefined && typeof config.reviewEvidencePreflight !== 'boolean')
@@ -504,14 +530,24 @@ async function main() {
   }
   if (![config.projectId, config.reviewerId].every((id) => typeof id === 'string' && uuid.test(id)))
     throw new Error('projectId and reviewerId must be UUIDs.');
-  const apiKey = process.env.REVIEW_OPENAI_API_KEY?.trim();
-  if (!apiKey) throw new Error('Set REVIEW_OPENAI_API_KEY to a dedicated OpenAI project key.');
+  if (values.project && config.projectId !== values.project)
+    throw new Error('Watcher config targets a different project than --project.');
+  const runtime = await realpath(config.runtime);
+  if (runtime !== (await realpath(fileURLToPath(new URL('../dist/runtime.js', import.meta.url)))))
+    throw new Error('Launch the dispatcher from the same immutable release as the configured runtime.');
   const workspace = await realpath(config.workspace);
   const evidenceRoot = await realpath(config.evidenceRoot);
   if (workspace === evidenceRoot || inside(evidenceRoot, workspace))
     throw new Error('Use a dedicated evidenceRoot that does not contain the workspace.');
   const sqlite = await realpath(config.sqlite);
-  const { createRuntime } = await import(pathToFileURL(await realpath(config.runtime)).href);
+  checkReviewDatabase(sqlite, config.projectId, config.reviewerId);
+  const apiKey = process.env.REVIEW_OPENAI_API_KEY?.trim();
+  if (!apiKey) throw new Error('Set REVIEW_OPENAI_API_KEY to a dedicated OpenAI project key.');
+  if (values.check) {
+    console.log(JSON.stringify({ ready: true, project: config.projectId, reviewer: config.reviewerId }));
+    return;
+  }
+  const { createRuntime } = await import(pathToFileURL(runtime).href);
   const app = createRuntime({ STORAGE_ADAPTER: 'sqlite', SQLITE_PATH: sqlite, EMBEDDING_PROVIDER: 'none' });
   await mkdir(dirname(config.ledger), { recursive: true, mode: 0o700 });
   const db = openLedger(config.ledger);

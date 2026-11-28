@@ -1324,8 +1324,9 @@ export class Application {
       'Resolve active registered execution before handing off responsibility.',
     );
   }
-  private async autoAssigned(reader: Reader, ticket: Ticket) {
+  private async autoAssigned(reader: Transaction, ticket: Ticket) {
     if (!ticket.assignee_id) return false;
+    if (reader.automaticallyAssigned) return reader.automaticallyAssigned(ticket);
     const [claim] = await reader.find('events', {
       where: { project_id: ticket.project_id, entity_id: ticket.id, type: 'work.claimed' },
       order: [{ field: 'seq', direction: 'desc' }],
@@ -1333,17 +1334,17 @@ export class Application {
     });
     if (claim?.actor_id !== ticket.assignee_id || claim.data.auto_assignee_id !== ticket.assignee_id)
       return false;
-    for (let offset = 0; offset < 10000; offset += 100) {
+    let cursor = claim.seq;
+    for (;;) {
       const writes = await reader.find('events', {
         where: {
           project_id: ticket.project_id,
           entity_id: ticket.id,
           type: { in: ['ticket.assigned', 'ticket.updated', 'ticket.invalidated'] },
-          seq: { gt: claim.seq },
+          seq: { gt: cursor },
         },
-        order: [{ field: 'seq', direction: 'desc' }],
+        order: [{ field: 'seq', direction: 'asc' }],
         limit: 100,
-        offset,
       });
       // Older runtimes do not distinguish explicit same-actor assignment writes.
       if (
@@ -1351,11 +1352,8 @@ export class Application {
       )
         return false;
       if (writes.length < 100) return true;
+      cursor = writes[writes.length - 1]!.seq;
     }
-    throw new DomainError(
-      'ASSIGNMENT_HISTORY_LIMIT',
-      'Assignment provenance exceeds 10,000 updates. Explicitly clear the assignment and reclaim before handing off.',
-    );
   }
   private async acceptHandoff(
     tx: Transaction,

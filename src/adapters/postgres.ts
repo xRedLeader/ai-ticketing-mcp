@@ -489,6 +489,23 @@ function repository(db: Executor): Transaction {
       );
       return result.rowCount === 1;
     },
+    async automaticallyAssigned(ticket) {
+      const {
+        rows: [row],
+      } = await db.query(
+        `SELECT type,actor_id,data->>'auto_assignee_id' AS assignee
+        FROM events WHERE project_id=$1 AND entity_id=$2 AND
+        (type IN ('work.claimed','ticket.assigned') OR
+         (type IN ('ticket.updated','ticket.invalidated') AND data->'assignment_unchanged' IS DISTINCT FROM 'true'::jsonb))
+        ORDER BY seq DESC LIMIT 1`,
+        [ticket.project_id, ticket.id],
+      );
+      return (
+        row?.type === 'work.claimed' &&
+        row.actor_id === ticket.assignee_id &&
+        row.assignee === ticket.assignee_id
+      );
+    },
     async unansweredQuestions(projectId, ticketId, blocking, limit, offset) {
       ensure(
         Number.isInteger(limit) && limit >= 1 && limit <= 10001 && Number.isInteger(offset) && offset >= 0,

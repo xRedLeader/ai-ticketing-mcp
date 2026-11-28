@@ -1,9 +1,16 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { createManagedProfileRecorder, type ProfileRecorder } from '../src/profiling.js';
+import {
+  createManagedProfileRecorder,
+  createProfileRecorder,
+  profileCapacity,
+  type ProfileRecorder,
+} from '../src/profiling.js';
 
 const reservation = 1024 + 2 * 256 * 1024;
 async function captureDirectory(work: (directory: string) => Promise<void>) {
@@ -18,6 +25,48 @@ async function captureDirectory(work: (directory: string) => Promise<void>) {
 }
 const start = (directory: string, quota: number) =>
   createManagedProfileRecorder({ directory, maxFileBytes: 1024, maxFiles: 1 }, quota);
+
+it('preflights a transition from unlimited to bounded without touching the old captures', async () => {
+  await captureDirectory(async (directory) => {
+    const options = { directory, maxFileBytes: 1024, maxFiles: 1 };
+    const old = await createProfileRecorder(options);
+    assert.equal((await profileCapacity(options, null)).open_reservation_bytes, reservation);
+    await old.close();
+    const before = await readdir(directory);
+    const report = await profileCapacity(options, reservation);
+    assert.equal(report.reserved_bytes, 2 * 256 * 1024);
+    assert.equal(report.open_reservation_bytes, 0);
+    assert.ok(report.file_bytes > 0 && report.file_bytes < report.reserved_bytes);
+    assert.equal(report.reason, 'CAPTURE_QUOTA');
+    await assert.rejects(start(directory, reservation), /CAPTURE_QUOTA/);
+    assert.deepEqual(await readdir(directory), before);
+    assert.equal((await profileCapacity(options, report.reserved_bytes + reservation)).ready, true);
+    const fresh = { ...options, directory: join(directory, 'next') };
+    assert.equal((await profileCapacity(fresh, reservation)).ready, true);
+    assert.deepEqual(await readdir(directory), before);
+    await (await start(fresh.directory, reservation)).close();
+  });
+});
+
+it('independent CLI processes cannot book the same last reservation', async () => {
+  await captureDirectory(async (directory) => {
+    const module = new URL('../src/profiling.ts', import.meta.url).href;
+    const program = `import {createManagedProfileRecorder} from ${JSON.stringify(module)};
+      try { const r=await createManagedProfileRecorder({directory:process.argv[1],maxFileBytes:1024,maxFiles:1},${reservation}); await r.close(); }
+      catch(e) { process.exitCode=e.message==='CAPTURE_QUOTA'?2:1; }`;
+    const exits = await Promise.all(
+      Array.from({ length: 4 }, async () => {
+        const child = spawn(
+          process.execPath,
+          ['--import', 'tsx', '--input-type=module', '-e', program, directory],
+          { stdio: 'ignore', windowsHide: true },
+        );
+        return (await once(child, 'exit'))[0];
+      }),
+    );
+    assert.deepEqual(exits.sort(), [0, 2, 2, 2]);
+  });
+});
 
 it('admits simultaneous recorders when their reservations fit the quota', async () => {
   await captureDirectory(async (directory) => {

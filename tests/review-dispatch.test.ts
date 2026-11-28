@@ -8,7 +8,13 @@ import { it } from 'node:test';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { fixture, hasCode } from '../src/testing/contracts.js';
 // @ts-expect-error The standalone dispatcher runs directly on Node.
-import { modelReview, openLedger, ReviewLaunchError, scanReviews } from '../examples/review-dispatch.mjs';
+import {
+  checkReviewDatabase,
+  modelReview,
+  openLedger,
+  ReviewLaunchError,
+  scanReviews,
+} from '../examples/review-dispatch.mjs';
 
 it('recovers an abruptly interrupted review and discards superseded feedback', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-restart-'));
@@ -18,11 +24,14 @@ it('recovers an abruptly interrupted review and discards superseded feedback', a
   try {
     await adapters.storage.migrate();
     const f = await fixture(adapters);
+    assert.throws(() => checkReviewDatabase(sqlitePath, f.project.id, f.reviewer.id), /registered agent/);
+    assert.throws(() => checkReviewDatabase(sqlitePath, f.project.id, f.other.id), /project_update/);
     await f.call(f.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
     await f.call(f.admin.id, 'project_update', {
       expected_revision: f.project.revision,
       reviewer_actor_id: f.other.id,
     });
+    checkReviewDatabase(sqlitePath, f.project.id, f.other.id);
     const submit = async () => {
       const ticket = await f.ticket();
       const claim = await f.claim(ticket.id);

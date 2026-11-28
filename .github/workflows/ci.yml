@@ -46,6 +46,11 @@ jobs:
           path: .local/claim-benchmark-results.json
           if-no-files-found: error
       - run: npm run build
+      - name: Rehearse SQLite upgrade and post-write recovery from PR 21
+        run: |
+          git worktree add --detach .local/upgrade-baseline e2a041c3a5e479e3a2ef0bae9558482eff151e15
+          node node_modules/typescript/bin/tsc -p .local/upgrade-baseline
+          node scripts/rehearse-sqlite-upgrade.mjs .local/upgrade-baseline .
       - run: npm audit --omit=dev --audit-level=high
       - name: Validate pull request commits and title
         if: github.event_name == 'pull_request'

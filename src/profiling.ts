@@ -1,4 +1,15 @@
-import { mkdir, open, readdir, rename, rmdir, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  rmdir,
+  statfs,
+  unlink,
+  writeFile,
+  type FileHandle,
+} from 'node:fs/promises';
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
@@ -398,6 +409,79 @@ export async function createProfileRecorder(options: ProfileOptions): Promise<Pr
   return recorder;
 }
 
+async function retainedReservation(root: string, quota: number, nextBytes: number, measure: boolean) {
+  let reserved = 0,
+    openReservation = 0,
+    size = 0,
+    runs = 0;
+  for (const entry of await readdir(root, { withFileTypes: true })) {
+    if (!managedRun.test(entry.name)) continue;
+    if (!entry.isDirectory()) throw new Error('INVALID_CAPTURE_DIRECTORY');
+    const folder = join(root, entry.name);
+    const file = await open(join(folder, 'run.json'), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    let closed = false;
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > manifestBytes) throw new Error('INVALID_CAPTURE_MANIFEST');
+      const run = JSON.parse(await file.readFile('utf8')) as ProfileRun;
+      const maximum = diskReservation(run.limits.max_file_bytes, run.limits.max_files);
+      closed = run.status === 'closed' && !!run.ended_at;
+      reserved += closed ? 2 * manifestBytes : maximum;
+      // An open recorder may rotate before admission completes. Reserve its whole remaining window.
+      if (!closed) openReservation += maximum;
+    } finally {
+      await file.close();
+    }
+    runs++;
+    if (measure || closed) {
+      for (const item of await readdir(folder)) {
+        const stat = await lstat(join(folder, item));
+        if (!stat.isFile()) throw new Error('INVALID_CAPTURE_DIRECTORY');
+        size += stat.size;
+        if (closed && item !== 'run.json' && item !== 'run.json.tmp') reserved += stat.size;
+      }
+    }
+    if (!measure && reserved + nextBytes > quota) throw new Error('CAPTURE_QUOTA');
+  }
+  return { runs, reserved_bytes: reserved, open_reservation_bytes: openReservation, file_bytes: size };
+}
+
+/** Read-only point-in-time estimate. Admission repeats the quota check under its lock. */
+export async function profileCapacity(options: ProfileOptions, quota: number | null) {
+  const root = resolve(options.directory);
+  const next = diskReservation(
+    options.maxFileBytes ?? defaults.max_file_bytes,
+    options.maxFiles ?? defaults.max_files,
+  );
+  let totals = { runs: 0, reserved_bytes: 0, open_reservation_bytes: 0, file_bytes: 0 };
+  let volume = root;
+  try {
+    await lstat(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    while (!fs.existsSync(volume) && dirname(volume) !== volume) volume = dirname(volume);
+  }
+  if (volume === root) totals = await retainedReservation(root, Infinity, next, true);
+  await fs.promises.access(volume, fs.constants.W_OK);
+  const { bavail, bsize } = await statfs(volume);
+  const free = bavail * bsize;
+  const reason = fs.existsSync(join(root, '.capture-admission'))
+    ? 'CAPTURE_ADMISSION_BUSY'
+    : quota !== null && next + totals.reserved_bytes > quota
+      ? 'CAPTURE_QUOTA'
+      : free < next + totals.open_reservation_bytes
+        ? 'CAPTURE_DISK_SPACE'
+        : null;
+  return {
+    ...totals,
+    next_run_bytes: next,
+    quota_bytes: quota,
+    free_bytes: free,
+    ready: reason === null,
+    reason,
+  };
+}
+
 /** Reserve a whole run so simultaneous CLI processes cannot overbook the shared capture directory. */
 export async function createManagedProfileRecorder(
   options: ProfileOptions,
@@ -405,7 +489,7 @@ export async function createManagedProfileRecorder(
 ): Promise<ProfileRecorder> {
   const root = resolve(options.directory);
   const lock = join(root, '.capture-admission');
-  let bytes = diskReservation(
+  const bytes = diskReservation(
     options.maxFileBytes ?? defaults.max_file_bytes,
     options.maxFiles ?? defaults.max_files,
   );
@@ -422,24 +506,10 @@ export async function createManagedProfileRecorder(
     }
   }
   try {
-    for (const entry of await readdir(root, { withFileTypes: true })) {
-      if (!managedRun.test(entry.name)) continue;
-      if (!entry.isDirectory()) throw new Error('INVALID_CAPTURE_DIRECTORY');
-      const file = await open(
-        join(root, entry.name, 'run.json'),
-        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
-      );
-      try {
-        const stat = await file.stat();
-        if (!stat.isFile() || stat.size > manifestBytes) throw new Error('INVALID_CAPTURE_MANIFEST');
-        const { limits } = JSON.parse(await file.readFile('utf8')) as ProfileRun;
-        bytes += diskReservation(limits.max_file_bytes, limits.max_files);
-      } finally {
-        await file.close();
-      }
-      if (bytes > maxRetainedBytes) throw new Error('CAPTURE_QUOTA');
-    }
     if (bytes > maxRetainedBytes) throw new Error('CAPTURE_QUOTA');
+    const retained = await retainedReservation(root, maxRetainedBytes, bytes, false);
+    const { bavail, bsize } = await statfs(root);
+    if (bavail * bsize < bytes + retained.open_reservation_bytes) throw new Error('CAPTURE_DISK_SPACE');
     return await createProfileRecorder(options);
   } finally {
     await rmdir(lock);
