@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { bindingCall, bindingCallSchema } from './scoped-review-tool.mjs';
 
 const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import.meta.url));
 // The pinned CLI reports its disabled code-mode host as an error item before the turn starts.
@@ -79,6 +81,9 @@ export async function checkCodex(config, invoke = runCodex) {
 export async function codexReview(config, instructions, input, invoke = runCodex) {
   const cwd = await mkdtemp(join(tmpdir(), 'ticket-review-'));
   try {
+    const outputSchema = config.bindingReviews ? join(cwd, 'ticket-review.schema.json') : schemaPath;
+    if (config.bindingReviews)
+      await writeFile(outputSchema, JSON.stringify(bindingCallSchema), { flag: 'wx', mode: 0o600 });
     const args = [
       '--no-daemon',
       'exec',
@@ -138,7 +143,7 @@ export async function codexReview(config, instructions, input, invoke = runCodex
         'unbounded_connection_retries',
       ].flatMap((feature) => ['--disable', feature]),
       '--output-schema',
-      schemaPath,
+      outputSchema,
       '-',
     ];
     const { stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input);
@@ -172,13 +177,19 @@ export async function codexReview(config, instructions, input, invoke = runCodex
             ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
             ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
         )
-      )
-        return JSON.parse(messages[0].item.text);
+      ) {
+        const value = JSON.parse(messages[0].item.text);
+        return config.bindingReviews ? bindingCall.parse(value).arguments : value;
+      }
     } catch {
       // JSON parse errors can quote private input.
     }
-    throw new Error('Codex did not return one complete tool-free review decision.');
+    throw new Error(
+      config.bindingReviews
+        ? 'Codex did not return one complete scoped ticket_review call.'
+        : 'Codex did not return one complete tool-free review decision.',
+    );
   } finally {
-    await rmdir(cwd);
+    await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
   }
 }

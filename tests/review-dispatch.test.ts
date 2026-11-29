@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { it } from 'node:test';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
+import { createApplication } from '../src/application.js';
 import { fixture, hasCode } from '../src/testing/contracts.js';
 // @ts-expect-error The standalone dispatcher runs directly on Node.
 import {
@@ -343,6 +344,113 @@ it('requires a new decision after reassignment and keeps model approval advisory
     await Promise.all([adapters.storage.close(), adapters.search.close()]);
     assert.equal(resolve(dirname(directory)), resolve(tmpdir()));
     assert.ok(basename(directory).startsWith('ticketing-review-reassignment-'));
+    await rm(directory, { recursive: true });
+  }
+});
+
+it('re-reviews old advice, fences changed revisions, and records one binding decision through MCP', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-binding-'));
+  const adapters = createSqliteAdapters(join(directory, 'tickets.sqlite'));
+  const path = join(directory, 'ledger.sqlite');
+  let db = openLedger(path);
+  try {
+    await adapters.storage.migrate();
+    const f = await fixture(adapters);
+    await f.call(f.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
+    await f.call(f.admin.id, 'project_update', {
+      expected_revision: f.project.revision,
+      reviewer_actor_id: f.other.id,
+    });
+    const app = createApplication({
+      storage: adapters.storage,
+      search: adapters.search,
+      bindingReviewProjectId: f.project.id,
+    });
+    const make = async () => {
+      const t = await f.ticket();
+      return f.submit(t.id, (await f.claim(t.id)).claim.token);
+    };
+    const first = await make(),
+      second = await make();
+    const automaticApproval = {
+      project_id: f.project.id,
+      ticket_id: first.ticket.id,
+      expected_revision: first.ticket.revision,
+      submission_id: first.submission.id,
+      decision: 'approve',
+      feedback: 'Fixture decision.',
+      automatic: true,
+      idempotency_key: 'assigned-review-guard',
+    };
+    await assert.rejects(
+      app.execute(f.reviewer.id, 'ticket_review', automaticApproval),
+      hasCode('FORBIDDEN'),
+    );
+    const otherProject = createApplication({
+      storage: adapters.storage,
+      search: adapters.search,
+      bindingReviewProjectId: f.worker.id,
+    });
+    await assert.rejects(
+      otherProject.execute(f.other.id, 'ticket_review', automaticApproval),
+      hasCode('FORBIDDEN'),
+    );
+    let calls = 0;
+    const reports: string[] = [];
+    const scan = (bindingReviews: boolean, review: (input: { submission: { id: string } }) => unknown) =>
+      scanReviews({
+        app,
+        db,
+        projectId: f.project.id,
+        reviewerId: f.other.id,
+        bindingReviews,
+        review: async (request: { submission: { id: string } }) => {
+          calls++;
+          return review(request);
+        },
+        report: (e: string) => reports.push(e),
+      });
+    const approve = () => ({ decision: 'approve', feedback: 'Independently verified fixture.' });
+    await scan(false, approve);
+    assert.equal(calls, 2);
+    assert.equal((await f.read(first.ticket.id)).ticket.status, 'in_review');
+    db.close();
+    db = openLedger(path);
+    await scan(true, async ({ submission }) => {
+      if (submission.id === second.submission.id)
+        await f.call(f.worker.id, 'ticket_note', {
+          ticket_id: second.ticket.id,
+          kind: 'comment',
+          body: 'New context during review.',
+        });
+      return approve();
+    });
+    assert.equal(calls, 4);
+    assert.equal((await f.read(first.ticket.id)).ticket.status, 'done');
+    assert.equal((await f.read(second.ticket.id)).ticket.status, 'in_review');
+    await scan(true, () => ({ decision: 'request_changes', feedback: 'Checked the revised context.' }));
+    db.close();
+    db = openLedger(path);
+    await scan(true, assert.fail);
+    assert.equal(calls, 5);
+    assert.equal((await f.read(second.ticket.id)).ticket.status, 'ready');
+    for (const [s, d] of [
+      [first, 'approve'],
+      [second, 'request_changes'],
+    ] as const) {
+      const reviews = await adapters.storage.find('reviews', {
+        where: { submission_id: s.submission.id },
+        limit: 2,
+      });
+      assert.equal(reviews.length, 1);
+      assert.equal(reviews[0]!.decision, d);
+      assert.equal(reviews[0]!.actor_id, f.other.id);
+    }
+    assert.equal(reports.filter((e) => e === 'recorded').length, 2);
+  } finally {
+    db.close();
+    await Promise.all([adapters.storage.close(), adapters.search.close()]);
+    assert.equal(dirname(directory), resolve(tmpdir()));
     await rm(directory, { recursive: true });
   }
 });

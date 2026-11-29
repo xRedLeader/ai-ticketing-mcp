@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { it } from 'node:test';
@@ -147,4 +147,28 @@ it('rejects partial turns, tool use, extra decisions, and untrusted diagnostics 
     runCodex(process.execPath, ['-e', 'process.exit(0)'], tmpdir(), 'x'.repeat(8 * 1024 * 1024)),
     /closed before the review packet was written/,
   );
+});
+
+it('accepts only an explicit ticket_review with verdict and feedback in binding mode', async () => {
+  const invoke = (value: unknown) => async (_binary, args) => {
+    assert(args.includes('mcp_servers={}'));
+    const schema = JSON.parse(await readFile(args[args.indexOf('--output-schema') + 1], 'utf8'));
+    assert.deepEqual(schema.required, ['name', 'arguments']);
+    assert.equal(schema.properties.arguments.additionalProperties, false);
+    return {
+      stdout: [start, { ...message, item: { ...message.item, text: JSON.stringify(value) } }, end]
+        .map((e) => JSON.stringify(e))
+        .join('\n'),
+    };
+  };
+  const options = { ...config, bindingReviews: true };
+  const call = { name: 'ticket_review', arguments: verdict };
+  assert.deepEqual(await codexReview(options, 'review', 'fixture', invoke(call)), verdict);
+  for (const invalid of [
+    verdict,
+    { ...call, name: 'ticket_update' },
+    { ...call, arguments: { ...verdict, ticket_id: 'other' } },
+    { ...call, submission_id: 'different' },
+  ])
+    await assert.rejects(codexReview(options, 'review', 'fixture', invoke(invalid)), /scoped ticket_review/);
 });

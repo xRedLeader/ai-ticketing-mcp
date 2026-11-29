@@ -88,6 +88,7 @@ export interface ApplicationOptions {
   countReferenceTokens?: (text: string) => number;
   referenceTokenMetrics?: boolean;
   autoAssignProjects?: readonly string[];
+  bindingReviewProjectId?: string;
   github?: GitHubConfiguration & { provider: GitHubProvider };
   webhook?: WebhookTarget;
   executionRecipes?: readonly ExecutionRecipeRegistration[];
@@ -160,6 +161,7 @@ export class Application {
   private countTokens: (text: string) => number;
   private referenceTokenMetrics: boolean;
   private readonly autoAssignProjects: ReadonlySet<string>;
+  private readonly bindingReviewProjectId?: string;
   private readonly github?: GitHubConfiguration & { provider: GitHubProvider };
   private readonly webhook?: WebhookTarget;
   private readonly executionRecipes = new Map<string, ExecutionRecipeRegistration>();
@@ -178,6 +180,12 @@ export class Application {
     token_accounting_failures: 0,
   };
   constructor(options: ApplicationOptions) {
+    ensure(
+      options.bindingReviewProjectId === undefined || uuid.test(options.bindingReviewProjectId),
+      'INVALID_CONFIG',
+      'Binding reviews require an exact project UUID.',
+    );
+    this.bindingReviewProjectId = options.bindingReviewProjectId;
     const projects = options.autoAssignProjects ?? [];
     ensure(
       projects.every((id) => uuid.test(id) || (id === '*' && projects.length === 1)),
@@ -4562,9 +4570,9 @@ export class Application {
             project.policy === 'independent' &&
               project.reviewer_actor_id === actor.id &&
               actor.kind === 'agent' &&
-              input.decision === 'request_changes',
+              (input.decision === 'request_changes' || this.bindingReviewProjectId === project.id),
             'FORBIDDEN',
-            'Automatic review requires the current assigned agent and cannot approve submissions.',
+            'Automatic review requires the assigned agent and project authorization for approvals.',
           );
         ensure(ticket.status === 'in_review', 'INVALID_TRANSITION', 'Ticket is not awaiting review.');
         const submission = await tx.get('submissions', input.submission_id);
