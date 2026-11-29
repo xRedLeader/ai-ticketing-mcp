@@ -26,6 +26,7 @@ export function runCodex(binary, args, cwd, input) {
     ),
   );
   return new Promise((resolve, reject) => {
+    let inputDelivered = false;
     const child = execFile(
       binary,
       args,
@@ -40,7 +41,11 @@ export function runCodex(binary, args, cwd, input) {
       },
       (error, stdout, stderr) => {
         // Native diagnostics can contain submitted evidence. Keep them out of dispatcher logs.
-        if (!error) return resolve({ stdout, stderr });
+        if (!error) {
+          if (input !== undefined && !inputDelivered)
+            return reject(new Error('Codex closed before the review packet was written.'));
+          return resolve({ stdout, stderr });
+        }
         const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
@@ -52,8 +57,10 @@ export function runCodex(binary, args, cwd, input) {
         );
       },
     );
-    child.stdin.on('error', () => {}); // An early client exit is reported by execFile.
-    child.stdin.end(input);
+    child.stdin.on('error', () => {}); // The write callback and process exit are checked together.
+    child.stdin.end(input, (error) => {
+      inputDelivered = !error;
+    });
   });
 }
 
@@ -140,21 +147,30 @@ export async function codexReview(config, instructions, input, invoke = runCodex
         .trim()
         .split(/\r?\n/)
         .map((line) => JSON.parse(line));
-      const messages = events.filter((e) => e.type === 'item.completed' && e.item.type === 'agent_message');
       const start = events.findIndex((e) => e.type === 'turn.started');
+      const items = events.slice(start + 1, -1);
+      const messages = items.filter(
+        (e) =>
+          e.type === 'item.completed' && e.item?.type === 'agent_message' && e.item.phase !== 'commentary',
+      );
       if (
+        start >= 0 &&
+        events
+          .slice(0, start)
+          .every(
+            (e, i) =>
+              (i === 0 && e.type === 'thread.started') ||
+              (e.type === 'item.completed' &&
+                e.item?.type === 'error' &&
+                e.item.message === disabledHostNotice),
+          ) &&
         events.at(-1)?.type === 'turn.completed' &&
-        events.filter((e) => e.type === 'turn.completed').length === 1 &&
         messages.length === 1 &&
-        events.every(
-          (e, index) =>
-            ['thread.started', 'turn.started', 'turn.completed'].includes(e.type) ||
-            (index < start &&
-              e.type === 'item.completed' &&
-              e.item?.type === 'error' &&
-              e.item.message === disabledHostNotice) ||
-            (['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
-              ['reasoning', 'agent_message', 'plan'].includes(e.item?.type)),
+        [undefined, 'final_answer'].includes(messages[0].item.phase) &&
+        items.every(
+          (e) =>
+            ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
+            ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
         )
       )
         return JSON.parse(messages[0].item.text);

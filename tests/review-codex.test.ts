@@ -9,6 +9,7 @@ import { modelReview } from '../examples/review-dispatch.mjs';
 const config = { codexPath: process.execPath, reviewModel: 'fixture-model', reviewTransport: 'codex-cli' };
 const verdict = { decision: 'approve', feedback: 'fixture covered' };
 const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } };
+const start = { type: 'turn.started' };
 const end = { type: 'turn.completed' };
 const disabledHost = {
   type: 'item.completed',
@@ -80,6 +81,7 @@ it('sends the same bounded instructions and evidence to a native child over stdi
     assert.equal(readFileSync(0, 'utf8'), ${JSON.stringify(packet.instructions + '\n\n' + packet.input)});
     console.log(${JSON.stringify(JSON.stringify(disabledHost))});
     console.log('{"type":"turn.started"}');
+    console.log('{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"Checking the receipt."}}');
     console.log(${JSON.stringify(JSON.stringify(message))});
     console.log(${JSON.stringify(JSON.stringify(end))});`,
   );
@@ -112,20 +114,19 @@ it('sends the same bounded instructions and evidence to a native child over stdi
 it('rejects partial turns, tool use, extra decisions, and untrusted diagnostics without logging their content', async () => {
   const bad = 'private-evidence-sentinel';
   for (const events of [
-    [{ type: 'turn.started' }, disabledHost, message, end],
-    [
-      { ...disabledHost, item: { type: 'error', message: 'Other startup failure' } },
-      { type: 'turn.started' },
-      message,
-      end,
-    ],
-    [message],
-    [message, end, end],
-    [message, message, end],
-    [{ ...message, item: { type: 'command_execution' } }, message, end],
-    [{ type: 'item.started', item: { type: 'mcp_tool_call' } }, message, end],
-    [{ type: 'error', message: bad }, message, end],
-    [{ ...message, item: { type: 'agent_message', text: bad } }, end],
+    [start, disabledHost, message, end],
+    [{ ...disabledHost, item: { type: 'error', message: 'Other startup failure' } }, start, message, end],
+    [message, end],
+    [message, start, end],
+    [start, message],
+    [start, message, start, end],
+    [start, message, end, end],
+    [start, message, message, end],
+    [start, { ...message, item: { ...message.item, phase: 'commentary' } }, end],
+    [start, { ...message, item: { type: 'command_execution' } }, message, end],
+    [start, { type: 'item.started', item: { type: 'mcp_tool_call' } }, message, end],
+    [start, { type: 'error', message: bad }, message, end],
+    [start, { ...message, item: { type: 'agent_message', text: bad } }, end],
   ]) {
     await assert.rejects(
       codexReview(config, 'instructions', bad, async () => ({
@@ -141,5 +142,9 @@ it('rejects partial turns, tool use, extra decisions, and untrusted diagnostics 
   await assert.rejects(
     runCodex(process.execPath, ['-e', 'process.stdout.write("x".repeat(3 * 1024 * 1024))'], tmpdir(), bad),
     /exceeded its output limit/,
+  );
+  await assert.rejects(
+    runCodex(process.execPath, ['-e', 'process.exit(0)'], tmpdir(), 'x'.repeat(8 * 1024 * 1024)),
+    /closed before the review packet was written/,
   );
 });
