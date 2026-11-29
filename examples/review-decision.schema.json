@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "feedback"],
+  "properties": {
+    "decision": { "type": "string", "enum": ["approve", "request_changes"] },
+    "feedback": { "type": "string" }
+  }
+}

@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { it } from 'node:test';
+import { checkCodex, codexReview, runCodex } from '../examples/codex-review.mjs';
+import { modelReview } from '../examples/review-dispatch.mjs';
+
+const config = { codexPath: process.execPath, reviewModel: 'fixture-model', reviewTransport: 'codex-cli' };
+const verdict = { decision: 'approve', feedback: 'fixture covered' };
+const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } };
+const end = { type: 'turn.completed' };
+
+it('checks ChatGPT sign-in without launching a review and rejects an unusable CLI configuration', async () => {
+  await checkCodex(config, async (binary, args, _cwd, input) => {
+    assert.equal(binary, process.execPath);
+    assert.deepEqual(args, ['--no-daemon', 'login', 'status']);
+    assert.equal(input, undefined);
+    return { stdout: '', stderr: 'Logged in using ChatGPT\n' };
+  });
+  await assert.rejects(
+    checkCodex(config, async () => ({ stdout: 'Logged in using an API key', stderr: '' })),
+    /Sign in/,
+  );
+  for (const override of [{ codexPath: 'codex' }, { reviewModel: '' }, { reviewEffort: 'typo' }])
+    await assert.rejects(
+      checkCodex({ ...config, ...override }, assert.fail),
+      /codexPath|reviewModel|reviewEffort/,
+    );
+});
+
+it('sends the same bounded instructions and evidence to a native child over stdin', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'review-codex-test-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const evidenceRoot = join(workspace, 'evidence');
+  await mkdir(evidenceRoot);
+  await writeFile(join(evidenceRoot, 'receipt.txt'), 'expected evidence');
+  const records = {
+    detail: { ticket: { title: 'test', description: 'read receipt' }, criteria: [{ id: 'c' }], blockers: [] },
+    submission: {
+      summary: 'test',
+      evidence: [
+        { criterion_id: 'c', references: ['evidence/receipt.txt', 'https://example.test/deferred'] },
+      ],
+    },
+  };
+  let packet;
+  await modelReview({ workspace, evidenceRoot }, records, async (_url, init) => {
+    packet = JSON.parse(init.body);
+    return Response.json({
+      status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(verdict) }] }],
+    });
+  });
+  const fake = join(workspace, 'native-client.mjs');
+  await writeFile(
+    fake,
+    `import assert from 'node:assert/strict';
+    import { readFileSync, readdirSync } from 'node:fs';
+    const args = process.argv.slice(2);
+    const value = key => args[args.indexOf(key) + 1];
+    assert.equal(value('-m'), 'fixture-model');
+    assert.equal(value('--sandbox'), 'read-only');
+    assert.equal(value('-C'), process.cwd());
+    assert.deepEqual(readdirSync(process.cwd()), []);
+    assert.equal(JSON.parse(readFileSync(value('--output-schema'))).additionalProperties, false);
+    assert(args.includes('--ignore-user-config') && args.includes('--ephemeral'));
+    assert(args.includes('forced_login_method="chatgpt"') && args.includes('mcp_servers={}'));
+    assert.equal(process.env.REVIEW_OPENAI_API_KEY, undefined);
+    assert.equal(args.at(-1), '-');
+    assert.equal(readFileSync(0, 'utf8'), ${JSON.stringify(packet.instructions + '\n\n' + packet.input)});
+    console.log(${JSON.stringify(JSON.stringify(message))});
+    console.log(${JSON.stringify(JSON.stringify(end))});`,
+  );
+  const prior = process.env.REVIEW_OPENAI_API_KEY;
+  process.env.REVIEW_OPENAI_API_KEY = 'private-test-sentinel';
+  t.after(() => {
+    if (prior === undefined) delete process.env.REVIEW_OPENAI_API_KEY;
+    else process.env.REVIEW_OPENAI_API_KEY = prior;
+  });
+  let launchedFrom;
+  const result = await modelReview(
+    { ...config, workspace, evidenceRoot },
+    records,
+    assert.fail,
+    (binary, args, cwd, input) => {
+      launchedFrom = cwd;
+      return runCodex(binary, [fake, ...args], cwd, input);
+    },
+  );
+  assert.deepEqual(result, verdict);
+  await assert.rejects(access(launchedFrom), { code: 'ENOENT' });
+  await assert.rejects(modelReview({ reviewTransport: 'typo' }, records, assert.fail), /reviewTransport/);
+  records.submission.evidence = [];
+  assert.equal(
+    (await modelReview({ ...config, workspace, evidenceRoot }, records, assert.fail, assert.fail)).decision,
+    'request_changes',
+  );
+});
+
+it('rejects partial turns, tool use, extra decisions, and untrusted diagnostics without logging their content', async () => {
+  const bad = 'private-evidence-sentinel';
+  for (const events of [
+    [message],
+    [message, end, end],
+    [message, message, end],
+    [{ ...message, item: { type: 'command_execution' } }, message, end],
+    [{ type: 'item.started', item: { type: 'mcp_tool_call' } }, message, end],
+    [{ type: 'error', message: bad }, message, end],
+    [{ ...message, item: { type: 'agent_message', text: bad } }, end],
+  ]) {
+    await assert.rejects(
+      codexReview(config, 'instructions', bad, async () => ({
+        stdout: events.map((event) => JSON.stringify(event)).join('\n'),
+      })),
+      { message: 'Codex did not return one complete tool-free review decision.' },
+    );
+  }
+  await assert.rejects(
+    runCodex(process.execPath, ['-e', 'console.error(process.argv[1]);process.exit(1)', bad], tmpdir(), bad),
+    { message: 'Codex process failed.' },
+  );
+  await assert.rejects(
+    runCodex(process.execPath, ['-e', 'process.stdout.write("x".repeat(3 * 1024 * 1024))'], tmpdir(), bad),
+    /exceeded its output limit/,
+  );
+});

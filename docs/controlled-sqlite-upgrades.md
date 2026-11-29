@@ -42,7 +42,7 @@ On failure keep writers stopped. Read `state.json`, fix the failed prerequisite 
 
 ## Reviewer and capture gates
 
-For each project authorized for automatic external review, resolve the dispatcher relative to its immutable runtime and check the expected project explicitly. This checks local paths, project identity, the selected registered agent, verifier/admin access and credential presence. The check opens neither a model request nor the dispatch ledger.
+For each project authorized for automatic external review, resolve the dispatcher relative to its immutable runtime and check the expected project explicitly. This checks local paths, project identity, the selected registered agent, verifier/admin access and the configured transport's credentials (Responses key presence or the native Codex client's ChatGPT login status). Run it under the watcher's operating-system account. The check opens neither a model request nor the dispatch ledger.
 
 ```powershell
 $runtime = (Get-Content -Raw -LiteralPath $WatcherConfig | ConvertFrom-Json).runtime
