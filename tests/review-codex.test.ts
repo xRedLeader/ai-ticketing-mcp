@@ -10,6 +10,14 @@ const config = { codexPath: process.execPath, reviewModel: 'fixture-model', revi
 const verdict = { decision: 'approve', feedback: 'fixture covered' };
 const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } };
 const end = { type: 'turn.completed' };
+const disabledHost = {
+  type: 'item.completed',
+  item: {
+    type: 'error',
+    message:
+      'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.',
+  },
+};
 
 it('checks ChatGPT sign-in without launching a review and rejects an unusable CLI configuration', async () => {
   await checkCodex(config, async (binary, args, _cwd, input) => {
@@ -66,9 +74,12 @@ it('sends the same bounded instructions and evidence to a native child over stdi
     assert.equal(JSON.parse(readFileSync(value('--output-schema'))).additionalProperties, false);
     assert(args.includes('--ignore-user-config') && args.includes('--ephemeral'));
     assert(args.includes('forced_login_method="chatgpt"') && args.includes('mcp_servers={}'));
+    assert(args.includes('suppress_unstable_features_warning=true'));
     assert.equal(process.env.REVIEW_OPENAI_API_KEY, undefined);
     assert.equal(args.at(-1), '-');
     assert.equal(readFileSync(0, 'utf8'), ${JSON.stringify(packet.instructions + '\n\n' + packet.input)});
+    console.log(${JSON.stringify(JSON.stringify(disabledHost))});
+    console.log('{"type":"turn.started"}');
     console.log(${JSON.stringify(JSON.stringify(message))});
     console.log(${JSON.stringify(JSON.stringify(end))});`,
   );
@@ -101,6 +112,13 @@ it('sends the same bounded instructions and evidence to a native child over stdi
 it('rejects partial turns, tool use, extra decisions, and untrusted diagnostics without logging their content', async () => {
   const bad = 'private-evidence-sentinel';
   for (const events of [
+    [{ type: 'turn.started' }, disabledHost, message, end],
+    [
+      { ...disabledHost, item: { type: 'error', message: 'Other startup failure' } },
+      { type: 'turn.started' },
+      message,
+      end,
+    ],
     [message],
     [message, end, end],
     [message, message, end],

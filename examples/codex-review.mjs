@@ -5,6 +5,9 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import.meta.url));
+// The pinned CLI reports its disabled code-mode host as an error item before the turn starts.
+const disabledHostNotice =
+  'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.';
 
 export class ReviewLaunchError extends Error {
   constructor(cause) {
@@ -97,6 +100,8 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       '-c',
       'project_doc_max_bytes=0',
       '-c',
+      'suppress_unstable_features_warning=true',
+      '-c',
       'mcp_servers={}',
       '-c',
       'approval_policy="on-request"',
@@ -136,13 +141,18 @@ export async function codexReview(config, instructions, input, invoke = runCodex
         .split(/\r?\n/)
         .map((line) => JSON.parse(line));
       const messages = events.filter((e) => e.type === 'item.completed' && e.item.type === 'agent_message');
+      const start = events.findIndex((e) => e.type === 'turn.started');
       if (
         events.at(-1)?.type === 'turn.completed' &&
         events.filter((e) => e.type === 'turn.completed').length === 1 &&
         messages.length === 1 &&
         events.every(
-          (e) =>
+          (e, index) =>
             ['thread.started', 'turn.started', 'turn.completed'].includes(e.type) ||
+            (index < start &&
+              e.type === 'item.completed' &&
+              e.item?.type === 'error' &&
+              e.item.message === disabledHostNotice) ||
             (['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
               ['reasoning', 'agent_message', 'plan'].includes(e.item?.type)),
         )
