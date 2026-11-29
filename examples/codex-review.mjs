@@ -1,0 +1,184 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import.meta.url));
+// The pinned CLI reports its disabled code-mode host as an error item before the turn starts.
+const disabledHostNotice =
+  'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.';
+
+export class ReviewLaunchError extends Error {
+  constructor(cause) {
+    super(cause.message, { cause });
+    this.code = cause.code;
+  }
+}
+
+export function runCodex(binary, args, cwd, input) {
+  // Keep access to the operator's sign-in; exclude provider overrides and application credentials.
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      /^(home|userprofile|codex_home|appdata|localappdata|systemroot|windir|temp|tmp|tmpdir|path|lang|xdg_runtime_dir|dbus_session_bus_address)$/i.test(
+        key,
+      ),
+    ),
+  );
+  return new Promise((resolve, reject) => {
+    let inputDelivered = false;
+    const child = execFile(
+      binary,
+      args,
+      {
+        cwd,
+        env,
+        windowsHide: true,
+        timeout: input === undefined ? 10_000 : 180_000,
+        killSignal: 'SIGKILL',
+        maxBuffer: 2 * 1024 * 1024,
+        encoding: 'utf8',
+      },
+      (error, stdout, stderr) => {
+        // Native diagnostics can contain submitted evidence. Keep them out of dispatcher logs.
+        if (!error) {
+          if (input !== undefined && !inputDelivered)
+            return reject(new Error('Codex closed before the review packet was written.'));
+          return resolve({ stdout, stderr });
+        }
+        const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        const failure = new Error(
+          bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
+        );
+        reject(
+          error.syscall?.startsWith('spawn')
+            ? new ReviewLaunchError({ message: failure.message, code: error.code })
+            : failure,
+        );
+      },
+    );
+    child.stdin.on('error', () => {}); // The write callback and process exit are checked together.
+    child.stdin.end(input, (error) => {
+      inputDelivered = !error;
+    });
+  });
+}
+
+export async function checkCodex(config, invoke = runCodex) {
+  if (typeof config.codexPath !== 'string' || !isAbsolute(config.codexPath))
+    throw new Error('Set codexPath to the absolute path of the native Codex executable.');
+  if (typeof config.reviewModel !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(config.reviewModel))
+    throw new Error('Set reviewModel to an explicit Codex model ID.');
+  if (!['low', 'medium', 'high', 'xhigh'].includes(config.reviewEffort ?? 'high'))
+    throw new Error('reviewEffort must be low, medium, high or xhigh.');
+  const { stdout, stderr } = await invoke(config.codexPath, ['--no-daemon', 'login', 'status'], tmpdir());
+  if (!/^Logged in using ChatGPT\s*$/im.test(stdout + '\n' + stderr))
+    throw new Error('Sign in to Codex using ChatGPT as the account running the dispatcher.');
+}
+
+export async function codexReview(config, instructions, input, invoke = runCodex) {
+  const cwd = await mkdtemp(join(tmpdir(), 'ticket-review-'));
+  try {
+    const args = [
+      '--no-daemon',
+      'exec',
+      '--ignore-user-config',
+      '--ignore-rules',
+      '--ephemeral',
+      '--strict-config',
+      '--json',
+      '--color',
+      'never',
+      '--skip-git-repo-check',
+      '--sandbox',
+      'read-only',
+      '-C',
+      cwd,
+      '-m',
+      config.reviewModel,
+      '-c',
+      'model_reasoning_effort=' + JSON.stringify(config.reviewEffort ?? 'high'),
+      '-c',
+      'forced_login_method="chatgpt"',
+      '-c',
+      'model_provider="openai"',
+      '-c',
+      'web_search="disabled"',
+      '-c',
+      'project_doc_max_bytes=0',
+      '-c',
+      'suppress_unstable_features_warning=true',
+      '-c',
+      'mcp_servers={}',
+      '-c',
+      'approval_policy="on-request"',
+      '-c',
+      'approvals_reviewer="auto_review"',
+      '--enable',
+      'skip_host_skill_discovery',
+      ...[
+        'plugins',
+        'apps',
+        'shell_tool',
+        'unified_exec',
+        'multi_agent',
+        'multi_agent_v2',
+        'code_mode',
+        'code_mode_host',
+        'browser_use',
+        'in_app_browser',
+        'computer_use',
+        'image_generation',
+        'view_image',
+        'hooks',
+        'memories',
+        'skill_search',
+        'remote_plugin',
+        'workspace_dependencies',
+        'unbounded_connection_retries',
+      ].flatMap((feature) => ['--disable', feature]),
+      '--output-schema',
+      schemaPath,
+      '-',
+    ];
+    const { stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input);
+    try {
+      const events = stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line));
+      const start = events.findIndex((e) => e.type === 'turn.started');
+      const items = events.slice(start + 1, -1);
+      const messages = items.filter(
+        (e) =>
+          e.type === 'item.completed' && e.item?.type === 'agent_message' && e.item.phase !== 'commentary',
+      );
+      if (
+        start >= 0 &&
+        events
+          .slice(0, start)
+          .every(
+            (e, i) =>
+              (i === 0 && e.type === 'thread.started') ||
+              (e.type === 'item.completed' &&
+                e.item?.type === 'error' &&
+                e.item.message === disabledHostNotice),
+          ) &&
+        events.at(-1)?.type === 'turn.completed' &&
+        messages.length === 1 &&
+        [undefined, 'final_answer'].includes(messages[0].item.phase) &&
+        items.every(
+          (e) =>
+            ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
+            ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
+        )
+      )
+        return JSON.parse(messages[0].item.text);
+    } catch {
+      // JSON parse errors can quote private input.
+    }
+    throw new Error('Codex did not return one complete tool-free review decision.');
+  } finally {
+    await rmdir(cwd);
+  }
+}
