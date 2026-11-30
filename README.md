@@ -15,7 +15,7 @@ Headless ticketing built for agents: find useful work, claim it safely, recover 
 - Optional [GitHub CI evidence](docs/mcp.md#github-evidence), [durable signed notifications](docs/operations.md#durable-signed-notifications), and [deterministic unblocking scheduling](docs/mcp.md#scheduling).
 - Durable checkpoints, blocking questions, decisions, and artifact references.
 - One-call context with complete requirements, project instructions, prior work, and explicit retrieval references.
-- Self, independent-agent, or human verification policies. Independent review is the default.
+- Self, independent-agent, or human verification policies. Independent review is the default. Project admins can opt into [automatic review at creation](docs/operations.md#enroll-projects-on-a-shared-review-host) and check dispatcher health through MCP.
 - Hybrid text/vector search, using local Ollama or a hosted OpenAI-compatible embedding provider.
 - Attributable events and durable polling cursors, without keeping an MCP connection alive.
 - Local stdio and OAuth-protected Streamable HTTP; no frontend or agent runtime required.

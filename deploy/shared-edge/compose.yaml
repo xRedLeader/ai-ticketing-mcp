@@ -1,0 +1,109 @@
+# Overlay for a VPS with an existing Caddy instance and one public DNS name.
+services:
+  proxy:
+    profiles: ['dedicated-proxy']
+  app:
+    image: ai-ticketing:${RELEASE:?Set release ID}
+    networks:
+      default: {}
+      website_edge:
+        aliases: [ticketing-mcp-app]
+  migrate:
+    image: ai-ticketing:${RELEASE:?Set release ID}
+  worker:
+    image: ai-ticketing:${RELEASE:?Set release ID}
+  keycloak:
+    networks:
+      default: {}
+      website_edge:
+        aliases: [ticketing-mcp-login]
+    environment:
+      JAVA_OPTS_KC_HEAP: -XX:MaxHeapSize=384m -XX:InitialHeapSize=128m
+    volumes: !override
+      - ${TICKETING_STATE:?Set private state directory}/realm.json:/opt/keycloak/data/import/ticketing.json:ro
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - exec 3<>/dev/tcp/127.0.0.1/9000; printf 'GET /health/ready HTTP/1.0\r\n\r\n' >&3; grep -q '200 OK' <&3
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 90s
+  headroom:
+    build:
+      context: .
+      dockerfile: deploy/shared-edge/Dockerfile.headroom
+    image: ticketing-headroom:0.45.0
+    restart: unless-stopped
+    init: true
+    environment:
+      HOME: /tmp
+      HF_HUB_OFFLINE: '1'
+      DO_NOT_TRACK: '1'
+    command:
+      [
+        'headroom',
+        'proxy',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '8787',
+        '--no-optimize',
+        '--no-cache',
+        '--no-ccr',
+      ]
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=4)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+  reviewer:
+    build:
+      context: .
+      dockerfile: deploy/shared-edge/Dockerfile.reviewer
+      args:
+        RELEASE: ${RELEASE:?Set release ID}
+    image: ticketing-reviewer:${RELEASE:?Set release ID}
+    init: true
+    restart: unless-stopped
+    network_mode: service:headroom
+    depends_on:
+      headroom:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://ticketing_app:${APP_DB_PASSWORD}@db:5432/ticketing
+      CODEX_HOME: /home/node/.codex
+    volumes:
+      - reviewer_auth:/home/node/.codex
+      - reviewer_ledger:/var/lib/ticketing-review
+      - ${TICKETING_STATE}/review-host.json:/etc/ticketing-review.json:ro
+      - ${TICKETING_STATE}/review-projects:/srv/review-projects:ro
+    entrypoint: ['/bin/sh', '/app/start-reviewer.sh']
+    command: ['watch']
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'test -s /tmp/review-host.pid && grep -Fzxq /app/examples/review-dispatch-host.mjs "/proc/$$(cat /tmp/review-host.pid)/cmdline"',
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 2
+volumes:
+  reviewer_auth:
+  reviewer_ledger:
+networks:
+  website_edge:
+    external: true
+    name: ${WEBSITE_EDGE_NETWORK:?Set existing Caddy network}

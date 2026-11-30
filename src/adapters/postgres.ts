@@ -20,6 +20,7 @@ import {
   type EmbeddingProfile,
   type Note,
   type SchedulingPolicy,
+  type ReviewDispatch,
 } from '../contracts.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
@@ -414,6 +415,46 @@ function repository(db: Executor): Transaction {
     return `"${key}"`;
   };
   return {
+    async reviewDispatch(projectId) {
+      const row = (await db.query('SELECT * FROM review_dispatches WHERE project_id=$1', [projectId]))
+        .rows[0];
+      return row ? (decode(row) as unknown as ReviewDispatch) : null;
+    },
+    async reviewDispatches(limit, afterProjectId) {
+      ensure(
+        Number.isSafeInteger(limit) && limit >= 1 && limit <= 10001,
+        'INVALID_QUERY',
+        'Page limit must be 1–10001.',
+      );
+      const rows =
+        afterProjectId === undefined
+          ? await db.query('SELECT * FROM review_dispatches ORDER BY project_id LIMIT $1', [limit])
+          : await db.query(
+              'SELECT * FROM review_dispatches WHERE project_id>$1 ORDER BY project_id LIMIT $2',
+              [afterProjectId, limit],
+            );
+      return rows.rows.map(decode) as unknown as ReviewDispatch[];
+    },
+    async setReviewDispatch(projectId, reviewerId, target) {
+      ensure(
+        (reviewerId === null) === (target === null),
+        'INVALID_INPUT',
+        'Reviewer and target must both be supplied or null.',
+      );
+      if (reviewerId === null) {
+        await db.query('DELETE FROM review_dispatches WHERE project_id=$1', [projectId]);
+        return;
+      }
+      ensure(
+        typeof target === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(target),
+        'INVALID_INPUT',
+        'Review target must be a configured alias.',
+      );
+      await db.query(
+        'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation) VALUES($1,$2,$3,$4) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,heartbeat_at=NULL,issue=NULL WHERE review_dispatches.reviewer_id<>excluded.reviewer_id OR review_dispatches.target<>excluded.target',
+        [projectId, reviewerId, target, randomUUID()],
+      );
+    },
     async executionStatusCounts(projectId, ticketId) {
       const rows = (
         await db.query(
@@ -662,6 +703,37 @@ function repository(db: Executor): Transaction {
 const snapshotClients = new WeakMap<Reader, { pool: pg.Pool; client: pg.PoolClient }>();
 
 export class PostgresStorage implements StorageAdapter {
+  reviewDispatch(projectId: string) {
+    return this.reader.reviewDispatch!(projectId);
+  }
+  reviewDispatches(limit: number, afterProjectId?: string) {
+    return this.reader.reviewDispatches!(limit, afterProjectId);
+  }
+  async heartbeatReviewDispatch(
+    projectId: string,
+    generation: string,
+    heartbeatAt: string,
+    issue: string | null,
+  ) {
+    ensure(
+      Number.isFinite(Date.parse(heartbeatAt)),
+      'INVALID_INPUT',
+      'Review heartbeat must be a timestamp.',
+    );
+    ensure(
+      issue === null || typeof issue === 'string',
+      'INVALID_INPUT',
+      'Review issue must be text or null.',
+    );
+    return (
+      (
+        await this.pool.query(
+          'UPDATE review_dispatches SET heartbeat_at=$1,issue=$2 WHERE project_id=$3 AND generation=$4',
+          [heartbeatAt, issue, projectId, generation],
+        )
+      ).rowCount === 1
+    );
+  }
   executionStatusCounts(projectId: string, ticketId: string) {
     return this.reader.executionStatusCounts!(projectId, ticketId);
   }
@@ -733,8 +805,16 @@ export class PostgresStorage implements StorageAdapter {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      const { get, find, unansweredQuestions, workCandidates, milestoneProgress, executionStatusCounts } =
-        repository(client);
+      const {
+        get,
+        find,
+        unansweredQuestions,
+        workCandidates,
+        milestoneProgress,
+        executionStatusCounts,
+        reviewDispatch,
+        reviewDispatches,
+      } = repository(client);
       const reader = {
         get,
         find,
@@ -742,6 +822,8 @@ export class PostgresStorage implements StorageAdapter {
         workCandidates,
         milestoneProgress,
         executionStatusCounts,
+        reviewDispatch,
+        reviewDispatches,
       };
       snapshotClients.set(reader, { pool: this.pool, client });
       let result: T;

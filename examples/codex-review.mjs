@@ -1,13 +1,46 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { bindingCall, bindingCallSchema } from './scoped-review-tool.mjs';
 
 const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import.meta.url));
 // The pinned CLI reports its disabled code-mode host as an error item before the turn starts.
 const disabledHostNotice =
   'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.';
+
+const startupEvent = (event, index) =>
+  (index === 0 && event.type === 'thread.started') ||
+  (event.type === 'item.completed' &&
+    event.item?.type === 'error' &&
+    event.item.message === disabledHostNotice);
+
+function rateLimited(stdout) {
+  try {
+    const events = stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    const start = events.findIndex((event) => event.type === 'turn.started');
+    const failure = events.at(-1);
+    const message = failure?.error?.message;
+    // shortcut: Codex 0.172.0 exec drops typed metadata; use typed HTTP status if exec adds it.
+    return (
+      failure?.type === 'turn.failed' &&
+      typeof message === 'string' &&
+      /^exceeded retry limit, last status: 429 Too Many Requests(?:, request id: [A-Za-z0-9_-]{1,128})?$/.test(
+        message,
+      ) &&
+      start >= 0 &&
+      events.slice(0, start).every(startupEvent) &&
+      events.slice(start + 1, -1).every((event) => event.type === 'error' && event.message === message)
+    );
+  } catch {
+    return false;
+  }
+}
 
 export class ReviewLaunchError extends Error {
   constructor(cause) {
@@ -47,6 +80,16 @@ export function runCodex(binary, args, cwd, input) {
           return resolve({ stdout, stderr });
         }
         const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        if (
+          !bounded &&
+          Number.isInteger(error.code) &&
+          input !== undefined &&
+          inputDelivered &&
+          rateLimited(stdout)
+        )
+          return reject(
+            new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' }),
+          );
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
         );
@@ -65,6 +108,8 @@ export function runCodex(binary, args, cwd, input) {
 }
 
 export async function checkCodex(config, invoke = runCodex) {
+  if (config.reviewProxy !== undefined && config.reviewProxy !== 'headroom')
+    throw new Error('reviewProxy must be headroom or omitted.');
   if (typeof config.codexPath !== 'string' || !isAbsolute(config.codexPath))
     throw new Error('Set codexPath to the absolute path of the native Codex executable.');
   if (typeof config.reviewModel !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(config.reviewModel))
@@ -79,6 +124,9 @@ export async function checkCodex(config, invoke = runCodex) {
 export async function codexReview(config, instructions, input, invoke = runCodex) {
   const cwd = await mkdtemp(join(tmpdir(), 'ticket-review-'));
   try {
+    const outputSchema = config.bindingReviews ? join(cwd, 'ticket-review.schema.json') : schemaPath;
+    if (config.bindingReviews)
+      await writeFile(outputSchema, JSON.stringify(bindingCallSchema), { flag: 'wx', mode: 0o600 });
     const args = [
       '--no-daemon',
       'exec',
@@ -101,7 +149,21 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       '-c',
       'forced_login_method="chatgpt"',
       '-c',
-      'model_provider="openai"',
+      ...(config.reviewProxy === 'headroom'
+        ? [
+            'model_provider="headroom"',
+            '-c',
+            'model_providers.headroom.name="Headroom"',
+            '-c',
+            'model_providers.headroom.base_url="http://127.0.0.1:8787/v1"',
+            '-c',
+            'model_providers.headroom.wire_api="responses"',
+            '-c',
+            'model_providers.headroom.requires_openai_auth=true',
+            '-c',
+            'model_providers.headroom.supports_websockets=true',
+          ]
+        : ['model_provider="openai"']),
       '-c',
       'web_search="disabled"',
       '-c',
@@ -138,10 +200,13 @@ export async function codexReview(config, instructions, input, invoke = runCodex
         'unbounded_connection_retries',
       ].flatMap((feature) => ['--disable', feature]),
       '--output-schema',
-      schemaPath,
+      outputSchema,
       '-',
     ];
+    await config.beforeReviewSend?.();
     const { stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input);
+    if (rateLimited(stdout))
+      throw new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' });
     try {
       const events = stdout
         .trim()
@@ -155,15 +220,7 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       );
       if (
         start >= 0 &&
-        events
-          .slice(0, start)
-          .every(
-            (e, i) =>
-              (i === 0 && e.type === 'thread.started') ||
-              (e.type === 'item.completed' &&
-                e.item?.type === 'error' &&
-                e.item.message === disabledHostNotice),
-          ) &&
+        events.slice(0, start).every(startupEvent) &&
         events.at(-1)?.type === 'turn.completed' &&
         messages.length === 1 &&
         [undefined, 'final_answer'].includes(messages[0].item.phase) &&
@@ -172,13 +229,19 @@ export async function codexReview(config, instructions, input, invoke = runCodex
             ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
             ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
         )
-      )
-        return JSON.parse(messages[0].item.text);
+      ) {
+        const value = JSON.parse(messages[0].item.text);
+        return config.bindingReviews ? bindingCall.parse(value).arguments : value;
+      }
     } catch {
       // JSON parse errors can quote private input.
     }
-    throw new Error('Codex did not return one complete tool-free review decision.');
+    throw new Error(
+      config.bindingReviews
+        ? 'Codex did not return one complete scoped ticket_review call.'
+        : 'Codex did not return one complete tool-free review decision.',
+    );
   } finally {
-    await rmdir(cwd);
+    await rm(cwd, { recursive: true, force: true, maxRetries: 3 });
   }
 }

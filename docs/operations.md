@@ -58,6 +58,87 @@ See the [controlled SQLite upgrade procedure](controlled-sqlite-upgrades.md) for
 
 ## Automatic local independent review
 
+### Enroll projects on a shared review host
+
+Run one `ai-ticketing-review-host` service against the same ticket database as the MCP. An administrator can then enroll projects through MCP while the service is running. The host discovers enrolled projects and checks their existing `in_review` queues on each pass. Each eligible review uses the assigned verifier's identity and the host account's signed-in Codex allowance.
+
+1. Apply PostgreSQL migration 033 or SQLite migration 025. For SQLite use the [controlled upgrade procedure](controlled-sqlite-upgrades.md).
+2. Prepare a private config like the following. For PostgreSQL set `storageAdapter` to `postgres`, omit `sqlite`, and supply `DATABASE_URL` to the host process. Keep the config, executable, database and durable ledger outside the evidence workspaces.
+
+   ```json
+   {
+     "storageAdapter": "sqlite",
+     "sqlite": "/srv/ticketing/data/tickets.sqlite",
+     "ledger": "/srv/ticketing/state/automatic-reviews.sqlite",
+     "codexPath": "/opt/codex/bin/codex",
+     "reviewModel": "gpt-6.2-astra",
+     "reviewEffort": "high",
+     "targets": {
+       "astra": {
+         "workspaceRoot": "/srv/ticketing/review-projects",
+         "reviewerId": "11111111-1111-4111-8111-111111111111"
+       }
+     }
+   }
+   ```
+
+3. Replace the example paths and reviewer UUID. The operator controls each target's workspace root and project-key directories. For project `PILOT`, create `/srv/ticketing/review-projects/PILOT/.review-evidence/` and place only evidence approved for OpenAI there. Cite files as `.review-evidence/receipt.txt` in submissions. Reserve each directory for its matching project. When changing the recipient or evidence mapping, provision a new target alias and explicitly register it.
+4. Run `ai-ticketing-review-host --config /srv/ticketing/host.json --check` under the service account. This checks local sign-in and migrated storage. Start that command without `--check` under your service manager or Windows Task Scheduler. From a built checkout, `node examples/review-dispatch-host.mjs` is the equivalent executable. Use one instance and retain its ledger across restarts. Stop a project's existing standalone watcher before switching it to the shared host.
+5. Use the full MCP profile. Call `project_create` with the selected agent's `reviewer_actor_id`, `review_dispatch: "automatic"` and the approved `dispatch_target` alias. For an existing project, call `project_dispatcher_register` with `project_id`, `review_dispatch: "automatic"`, `dispatch_target` and an idempotency key. Enrollment authorizes review of current and future eligible submissions, including sending bounded evidence to OpenAI and recording binding decisions.
+
+Check `project_get.review_dispatch` after enrollment. A null heartbeat means the host has yet to acknowledge it. A heartbeat at least 60 seconds old sets `stale`. A fresh heartbeat and an `issue` code indicate the host is running but encountered a problem. Check the target mapping, assigned reviewer, evidence directory or pending submission as indicated. Use `ticket_history` with `kind: "reviews"` to verify the recorded actor, submission ID, decision and feedback. For scheduled diagnostics, `--once` scans enrolled projects and exits nonzero when a project reports an issue.
+
+To disable automatic review, call `project_dispatcher_register` with `review_dispatch: "manual"`, the project ID and a fresh idempotency key. Changing the project reviewer or review policy also clears enrollment. The host rechecks enrollment before sending evidence, and the server checks it again before committing a decision. Once a provider request has been sent, disabling enrollment can still prevent its decision from being recorded.
+
+On Windows, the following PowerShell example registers the shared host once for the current signed-in user. Use absolute paths to the Node 24+ executable, the built release and the private host config. The task starts immediately and at later logons.
+
+```powershell
+$reviewNode = 'C:\Tools\node24\node.exe'
+$reviewScript = 'C:\Ticketing\release\examples\review-dispatch-host.mjs'
+$reviewConfig = 'C:\Ticketing\private\host.json'
+& $reviewNode $reviewScript --config $reviewConfig --check
+if ($LASTEXITCODE) { throw 'Dispatcher preflight failed.' }
+$action = New-ScheduledTaskAction -Execute $reviewNode -Argument ('"{0}" --config "{1}"' -f $reviewScript, $reviewConfig)
+$account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'AI Ticketing Shared Review Host' -Action $action -Trigger $trigger -Settings $settings -User $account
+Start-ScheduledTask -TaskName 'AI Ticketing Shared Review Host'
+```
+
+### Standalone project watcher
+
+The `review_dispatch` field in `project_get` reports shared-host enrollment. Use the standalone launcher's own process and ledger to check a project still configured that way.
+
+### Shared Caddy edge and private Headroom proxy
+
+The `deploy/shared-edge/compose.yaml` overlay applies after `compose.yaml` and `deploy/compose.production.yaml`. Set `RELEASE` to the source revision, `WEBSITE_EDGE_NETWORK` to the existing Caddy network, and `TICKETING_STATE` to a private absolute directory containing `realm.json`, `review-host.json` and `review-projects/`. Configure one public hostname: set both `TICKETING_DOMAIN` and `LOGIN_DOMAIN` to it, both `PUBLIC_URL` and `KEYCLOAK_PUBLIC_URL` to its HTTPS origin, and the OAuth audience, issuer and JWKS URL to that origin's `/mcp`, `/realms/ticketing` and `/realms/ticketing/protocol/openid-connect/certs` respectively. Set `ALLOWED_ORIGIN_HOSTS` to the hostname. Add the supplied Caddy site block to the existing proxy with its hostname substituted. Only the MCP resource, its discovery document, the ticketing realm and login assets are routed. Database credentials and the private coordinator client secret belong on the server or in the authorized client's secret store.
+
+The dedicated-proxy `scripts/check-production.mjs` command requires separate hostnames and does not load this overlay. For a new shared-edge realm, prepare the audience through its exported helper instead, from the repository root with the private environment file. This creates the public import without starting services; an existing realm still needs its live issuer, audience and client scopes updated as described in [production HTTPS](production-https.md).
+
+```sh
+node --env-file=/srv/ticketing/private/.env --input-type=module -e 'import { prepareProductionRealm } from "./scripts/check-production.mjs"; await prepareProductionRealm(process.env.TICKETING_STATE + "/realm.json", process.env.OAUTH_AUDIENCE);'
+```
+
+Build the application image first, then the reviewer and Headroom images. Set `"reviewProxy": "headroom"` in the private host config. Set its ledger to `/var/lib/ticketing-review/ledger.sqlite`, workspace root to `/srv/review-projects`, and executable to `/usr/local/bin/codex`. Make the config and approved evidence readable by container UID 1000 while keeping host access restricted. The reviewer and Headroom share a network namespace. Headroom listens on loopback and uses passthrough mode to preserve review evidence. Its port is private. The Codex credential volume is separate from ticket and evidence storage.
+
+Use the same Compose project, environment file and overlays for every command. For example, from the repository root, replace the private environment path below and retain the deployment's existing project name. Add `--profile local-ai` to the function if using the bundled Ollama embedding service.
+
+```sh
+ticketing() {
+  docker compose --project-name ai-ticketing-mcp --env-file /srv/ticketing/private/.env \
+    -f compose.yaml -f deploy/compose.production.yaml -f deploy/shared-edge/compose.yaml \
+    --profile auth "$@"
+}
+ticketing build app
+ticketing build reviewer headroom
+ticketing up -d --no-build
+```
+
+With the database migrated and Headroom healthy, use `ticketing run --rm --no-deps --entrypoint codex reviewer --no-daemon login --device-auth` as the deployment operator. Complete the login in your browser. Run `ticketing run --rm --no-deps reviewer --config /etc/ticketing-review.json --check` to verify local readiness. Verify the public endpoint through an authenticated MCP client and verify that anonymous requests get HTTP 401.
+
+The supervised reviewer can also start before device login. It reports unhealthy until the operator signs in and the dispatcher starts. For a read-only client smoke test, run `ticketing exec -T app node deploy/shared-edge/check-client.mjs < /private/path/coordinator.json`. The input must contain the registered confidential client's `issuer`, `client_id` and `client_secret`. The check tests anonymous rejection, HTTPS resource discovery, token issuance, MCP initialization, tool discovery and a real project list without printing credentials.
+
 `node examples/review-dispatch.mjs --config PATH` checks one project's `in_review` queue every five seconds, including submissions already waiting at startup. Use Node 24+ and the matching built SQLite runtime. The private JSON configuration has absolute paths `runtime` (the built `runtime.js`), `sqlite` (the live store), `ledger` (a private local SQLite file), `workspace` (the checkout), and `evidenceRoot` (a dedicated directory containing only publishable review evidence), plus `projectId` and `reviewerId` UUIDs. Set the project's `reviewer_actor_id` to the registered agent with verifier access.
 
 Both transports send the bounded review packet to OpenAI. Enable dispatch only for projects authorized to send that evidence. Choose the transport in the watcher's private configuration.
@@ -67,13 +148,17 @@ Both transports send the bounded review packet to OpenAI. Enable dispatch only f
 
 Run `node examples/review-dispatch.mjs --config PATH --project PROJECT_UUID --check` as the account that will run the watcher. This verifies the project and transport credentials locally. The first actual review exercises provider access to the configured model. Remove `--check` to resume polling or use `--once` for one pass.
 
-The dispatcher can record requests for changes. When the model recommends approval, it logs `approval_required` and keeps the recommendation in its private ledger. An authorized verifier independently checks the evidence and records approval through the normal review tool. Reassignment, a new submission, and changed requirements are checked before recording feedback. Keep the same ledger across restarts so the dispatcher can replay a decision bound to the same reviewer. Unbound legacy decisions require a fresh review. Stop older dispatcher processes before upgrading the ledger.
+By default the dispatcher records requests for changes and logs approval recommendations as `approval_required`. An authorized verifier can sign off through the normal review tool.
+
+To authorize binding decisions for a project's signed-in Codex watcher, set `"bindingReviews": true` in its private configuration. The verifier returns one explicit `ticket_review` call containing its decision and feedback. The dispatcher executes it through an in-process MCP session scoped to that reviewer, project, submission and reviewed ticket revision. The transaction rechecks assignment, independence and the latest submission. Approval also requires passing evidence, resolved blockers and completed children. A recorded approval moves the ticket to `done`; a request for changes returns it to `ready`.
+
+Keep the same ledger on restart. Enabling binding review reruns pending submissions with old advisory decisions. A changed ticket revision or reviewer also requires a fresh decision. A retry of a binding decision for the same reviewer and revision reuses the receipt key. Stop older dispatcher processes before upgrading the ledger, run `--check` to verify the effective mode, and verify both the submission ID and recorded decision in `ticket_history`.
 
 Each active review renews a 30-second lease every five seconds. After an interruption, the first scan after expiry can retry the current submission. A previous attempt loses permission to save its decision when its lease expires or its reviewer is replaced. Interrupted attempts and rate limits share the three-attempt limit. The dispatcher logs `review_failed` with `REVIEW_INTERRUPTED` when the final attempt expires. At that point the ticket remains available for manual review. Older failed entries still get one recovery attempt if their submission is current. A new submission gets its own attempt.
 
 The packet includes up to 16 KiB from each of the first eight readable, distinct text attachments under `evidenceRoot`. Truncated reads count toward the cap. URLs, excluded paths and missing files leave slots available for later receipts. Packets over 512 KiB and submissions that cite native execution artifacts stay available for manual review. Reviewers can use `artifact_read` to verify complete bytes and hashes.
 
-Evidence preflight runs before the provider call. A criterion with no citation, or with every cited receipt confirmed absent in an accessible evidence directory, gets a request for changes naming its criterion ID. A criterion with only ambiguous evidence (truncated, inaccessible, external or deferred past the cap) goes to manual review. One complete attachment allows the reviewer to judge the criterion. For mixed coverage, the dispatcher tells the reviewer to use delivered contents and logs the affected criterion IDs and coverage states. Set `"reviewEvidencePreflight": false` to use the model for the evidence-completeness decision.
+Evidence preflight identifies criteria with no citation or only confirmed missing receipts. In advisory mode it issues a request for changes naming those criteria. In binding mode it sends the finding to the assigned reviewer. Only the reviewer's explicit request for changes can be recorded while evidence is confirmed missing. A criterion with only ambiguous evidence (truncated, inaccessible, external or deferred past the cap) goes to manual review. One complete attachment allows the reviewer to judge the criterion. For mixed coverage, the dispatcher tells the reviewer to use delivered contents and logs the affected criterion IDs and coverage states. Set `"reviewEvidencePreflight": false` to use the model for the evidence-completeness decision.
 
 The dispatcher defaults to `"reviewPacketFormat": "full"`. Set `"reviewPacketFormat": "compact"` in its local configuration to share repeated hexadecimal chunks inside complete JSON attachments. The single request carries a dictionary and ordered parts that reconstruct the original attachment text exactly. The dispatcher uses the full representation whenever the candidate fails to reduce both UTF-8 input bytes and reference tokens. See the [review benchmark](review-benchmark.md).
 

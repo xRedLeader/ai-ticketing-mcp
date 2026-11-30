@@ -51,7 +51,7 @@ node (Join-Path $release 'examples/review-dispatch.mjs') --config $WatcherConfig
 node (Join-Path $release 'dist/cli.js') profile-capacity
 ```
 
-Use that same dispatcher path for the actual watcher. A deliberately manual project can name a human or agent reviewer without a watcher or provider key. Keep old dispatch ledgers and inspect unfinished attempts before replacing a watcher. An approval recommendation requires an independently recorded decision.
+Use that same dispatcher path for the actual watcher. A deliberately manual project can name a human or agent reviewer without a watcher or provider key. Keep old dispatch ledgers and inspect unfinished attempts before replacing a watcher. Verify the expected `bindingReviews` setting in the preflight output. Advisory approvals require separate sign-off. Enabling binding mode sends waiting advisory submissions through fresh independent review.
 
 Run the capacity command with the exact backend environment. Exit 0 means the next recorder fits the shared quota and current free space. Exit 2 identifies disabled capture, a busy admission lock, insufficient space or quota exhaustion. A filesystem/manifest inspection failure also blocks the gate. The report separates file bytes, charged reservations, the next run and available disk bytes. Reserve additional headroom for all active writers, the database, backups and other applications on the volume.
 

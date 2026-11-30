@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { it } from 'node:test';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
+import { createApplication } from '../src/application.js';
 import { fixture, hasCode } from '../src/testing/contracts.js';
 // @ts-expect-error The standalone dispatcher runs directly on Node.
 import {
@@ -15,6 +16,68 @@ import {
   ReviewLaunchError,
   scanReviews,
 } from '../examples/review-dispatch.mjs';
+
+it('invalidates only unrecorded synthetic binding rejections on ledger upgrade', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-migrate-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'ledger.sqlite');
+  let db = openLedger(path);
+  try {
+    db.exec('PRAGMA user_version=0');
+    const add = db.prepare(
+      'INSERT INTO review_dispatch(submission_id,state,binding_revision,decision) VALUES(?,?,?,?)',
+    );
+    const synthetic = JSON.stringify({
+      decision: 'request_changes',
+      feedback:
+        'Supply a readable evidence receipt for each listed criterion. No cited receipt was available for: c1.',
+    });
+    add.run('pending', 'decision', 4, synthetic);
+    add.run('recorded', 'finished', 4, synthetic);
+    add.run('advisory', 'decision', null, synthetic);
+    add.run(
+      'model',
+      'decision',
+      4,
+      JSON.stringify({ decision: 'request_changes', feedback: 'Wrong result.' }),
+    );
+    db.close();
+    db = openLedger(path);
+    assert.deepEqual(
+      db
+        .prepare('SELECT submission_id FROM review_dispatch ORDER BY submission_id')
+        .all()
+        .map((row) => row.submission_id),
+      ['advisory', 'model', 'recorded'],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+it('leaves an enrolled project to its supervisor without launching the legacy reviewer', async () => {
+  const db = openLedger(':memory:');
+  let reads = 0;
+  try {
+    await scanReviews({
+      app: {
+        async execute(_actor: string, name: string) {
+          assert.equal(name, 'project_get');
+          reads++;
+          return { review_dispatch: { mode: 'automatic' } };
+        },
+      },
+      db,
+      projectId: 'enrolled',
+      reviewerId: 'verifier',
+      bindingReviews: true,
+      review: assert.fail,
+    });
+    assert.equal(reads, 1);
+  } finally {
+    db.close();
+  }
+});
 
 it('recovers an abruptly interrupted review and discards superseded feedback', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-restart-'));
@@ -347,6 +410,113 @@ it('requires a new decision after reassignment and keeps model approval advisory
   }
 });
 
+it('re-reviews old advice, fences changed revisions, and records one binding decision through MCP', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-binding-'));
+  const adapters = createSqliteAdapters(join(directory, 'tickets.sqlite'));
+  const path = join(directory, 'ledger.sqlite');
+  let db = openLedger(path);
+  try {
+    await adapters.storage.migrate();
+    const f = await fixture(adapters);
+    await f.call(f.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
+    await f.call(f.admin.id, 'project_update', {
+      expected_revision: f.project.revision,
+      reviewer_actor_id: f.other.id,
+    });
+    const app = createApplication({
+      storage: adapters.storage,
+      search: adapters.search,
+      bindingReviewProjectId: f.project.id,
+    });
+    const make = async () => {
+      const t = await f.ticket();
+      return f.submit(t.id, (await f.claim(t.id)).claim.token);
+    };
+    const first = await make(),
+      second = await make();
+    const automaticApproval = {
+      project_id: f.project.id,
+      ticket_id: first.ticket.id,
+      expected_revision: first.ticket.revision,
+      submission_id: first.submission.id,
+      decision: 'approve',
+      feedback: 'Fixture decision.',
+      automatic: true,
+      idempotency_key: 'assigned-review-guard',
+    };
+    await assert.rejects(
+      app.execute(f.reviewer.id, 'ticket_review', automaticApproval),
+      hasCode('FORBIDDEN'),
+    );
+    const otherProject = createApplication({
+      storage: adapters.storage,
+      search: adapters.search,
+      bindingReviewProjectId: f.worker.id,
+    });
+    await assert.rejects(
+      otherProject.execute(f.other.id, 'ticket_review', automaticApproval),
+      hasCode('FORBIDDEN'),
+    );
+    let calls = 0;
+    const reports: string[] = [];
+    const scan = (bindingReviews: boolean, review: (input: { submission: { id: string } }) => unknown) =>
+      scanReviews({
+        app,
+        db,
+        projectId: f.project.id,
+        reviewerId: f.other.id,
+        bindingReviews,
+        review: async (request: { submission: { id: string } }) => {
+          calls++;
+          return review(request);
+        },
+        report: (e: string) => reports.push(e),
+      });
+    const approve = () => ({ decision: 'approve', feedback: 'Independently verified fixture.' });
+    await scan(false, approve);
+    assert.equal(calls, 2);
+    assert.equal((await f.read(first.ticket.id)).ticket.status, 'in_review');
+    db.close();
+    db = openLedger(path);
+    await scan(true, async ({ submission }) => {
+      if (submission.id === second.submission.id)
+        await f.call(f.worker.id, 'ticket_note', {
+          ticket_id: second.ticket.id,
+          kind: 'comment',
+          body: 'New context during review.',
+        });
+      return approve();
+    });
+    assert.equal(calls, 4);
+    assert.equal((await f.read(first.ticket.id)).ticket.status, 'done');
+    assert.equal((await f.read(second.ticket.id)).ticket.status, 'in_review');
+    await scan(true, () => ({ decision: 'request_changes', feedback: 'Checked the revised context.' }));
+    db.close();
+    db = openLedger(path);
+    await scan(true, assert.fail);
+    assert.equal(calls, 5);
+    assert.equal((await f.read(second.ticket.id)).ticket.status, 'ready');
+    for (const [s, d] of [
+      [first, 'approve'],
+      [second, 'request_changes'],
+    ] as const) {
+      const reviews = await adapters.storage.find('reviews', {
+        where: { submission_id: s.submission.id },
+        limit: 2,
+      });
+      assert.equal(reviews.length, 1);
+      assert.equal(reviews[0]!.decision, d);
+      assert.equal(reviews[0]!.actor_id, f.other.id);
+    }
+    assert.equal(reports.filter((e) => e === 'recorded').length, 2);
+  } finally {
+    db.close();
+    await Promise.all([adapters.storage.close(), adapters.search.close()]);
+    assert.equal(dirname(directory), resolve(tmpdir()));
+    await rm(directory, { recursive: true });
+  }
+});
+
 it('sends only the bounded evidence packet to the tool-free review model', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-packet-'));
   const evidenceRoot = join(directory, 'evidence');
@@ -396,6 +566,38 @@ it('sends only the bounded evidence packet to the tool-free review model', async
     await rm(privateFile, { force: true });
     await rmdir(evidenceRoot);
     await rmdir(directory);
+  }
+});
+
+it('revalidates authorization after packet assembly immediately before the provider send', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'review-send-guard-'));
+  const evidenceRoot = join(directory, 'evidence');
+  await mkdir(evidenceRoot);
+  await writeFile(join(evidenceRoot, 'receipt.txt'), 'authorized receipt');
+  try {
+    let checked = false;
+    await assert.rejects(
+      modelReview(
+        {
+          workspace: directory,
+          evidenceRoot,
+          async beforeReviewSend() {
+            checked = true;
+            throw Object.assign(new Error('revoked'), { code: 'REVIEW_DISPATCH_REVOKED' });
+          },
+        },
+        {
+          detail: { ticket: { title: 'Review', description: 'Check receipt' }, criteria: [], blockers: [] },
+          submission: { summary: 'Complete', evidence: [{ references: ['evidence/receipt.txt'] }] },
+        },
+        assert.fail,
+      ),
+      { code: 'REVIEW_DISPATCH_REVOKED' },
+    );
+    assert.equal(checked, true);
+  } finally {
+    assert.equal(dirname(directory), resolve(tmpdir()));
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

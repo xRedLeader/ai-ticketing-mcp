@@ -48,6 +48,15 @@ export interface Member {
   actor_id: string;
   role: Role;
 }
+export interface ReviewDispatch {
+  project_id: string;
+  reviewer_id: string;
+  target: string;
+  /** Changes whenever enrollment is replaced, including disable and re-enroll. */
+  generation: string;
+  heartbeat_at: string | null;
+  issue: string | null;
+}
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
   id: string;
@@ -632,6 +641,9 @@ export interface Query<T> {
   offset?: number;
 }
 export interface Reader {
+  reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
+  /** Enrolled projects only, ordered by project_id with an exclusive cursor. */
+  reviewDispatches?(limit: number, afterProjectId?: string): Promise<ReviewDispatch[]>;
   /** All run states for one ticket; terminal execution projections must remain immutable. */
   executionStatusCounts?(
     projectId: string,
@@ -661,6 +673,8 @@ export interface Reader {
   find<K extends Table>(table: K, query?: Query<Tables[K]>): Promise<Tables[K][]>;
 }
 export interface Transaction extends Reader {
+  /** null/null disables; an unchanged association preserves generation and health. */
+  setReviewDispatch?(projectId: string, reviewerId: string | null, target: string | null): Promise<void>;
   /** Current automatic assignment provenance, including legacy same-actor pins. */
   automaticallyAssigned?(ticket: Ticket): Promise<boolean>;
   /** Serialize only reference writers/retrieval (shared) with operator retirement (exclusive). */
@@ -675,6 +689,13 @@ export interface Transaction extends Reader {
   remove<K extends Table>(table: K, id: string): Promise<void>;
 }
 export interface StorageAdapter extends Reader {
+  /** False when enrollment changed or was disabled before this host update. */
+  heartbeatReviewDispatch?(
+    projectId: string,
+    generation: string,
+    heartbeatAt: string,
+    issue: string | null,
+  ): Promise<boolean>;
   readonly branchDispatches?: true;
   /** Optional proposal intake; ticket reads remain compatible without these tables. */
   readonly ideaIntake?: true;

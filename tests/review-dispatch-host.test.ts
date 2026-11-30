@@ -1,0 +1,394 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { it, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createSqliteAdapters } from '../src/adapters/sqlite.js';
+import { createRuntime } from '../src/runtime.js';
+import { fixture } from '../src/testing/contracts.js';
+// @ts-expect-error The standalone provider adapter runs directly on Node.
+import { ReviewLaunchError } from '../examples/codex-review.mjs';
+// @ts-expect-error The installed supervisor runs directly on Node.
+import { createReviewHost, main } from '../examples/review-dispatch-host.mjs';
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function setup(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), 'review-host-'));
+  const sqlite = join(directory, 'tickets.sqlite');
+  const workspaceRoot = join(directory, 'workspaces');
+  await mkdir(workspaceRoot);
+  const adapters = createSqliteAdapters(sqlite);
+  await adapters.storage.migrate();
+  const f = await fixture(adapters);
+  const events: { event: string; code?: string }[] = [];
+  const hosts: { close(): Promise<void> }[] = [];
+  t.after(async () => {
+    for (const host of hosts) await host.close();
+    await Promise.all([adapters.storage.close(), adapters.search.close()]);
+    assert.equal(dirname(directory), resolve(tmpdir()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const enroll = async (project: Fixture, target = 'local') => {
+    await project.call(project.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
+    const current = await adapters.storage.get('projects', project.project.id);
+    await project.call(project.admin.id, 'project_update', {
+      expected_revision: current!.revision,
+      reviewer_actor_id: f.other.id,
+    });
+    await project.call(project.admin.id, 'project_dispatcher_register', {
+      review_dispatch: 'automatic',
+      dispatch_target: target,
+    });
+    const evidenceRoot = join(workspaceRoot, project.project.key, '.review-evidence');
+    await mkdir(evidenceRoot, { recursive: true });
+    await writeFile(join(evidenceRoot, 'receipt.txt'), 'The access check passed.');
+    return evidenceRoot;
+  };
+  const submit = async (project: Fixture, references = ['.review-evidence/receipt.txt']) => {
+    const ticket = await project.ticket();
+    const claim = await project.claim(ticket.id);
+    const detail = await project.read(ticket.id);
+    const result = await project.call(project.worker.id, 'ticket_submit', {
+      ticket_id: ticket.id,
+      claim_token: claim.claim.token,
+      expected_revision: detail.ticket.revision,
+      summary: 'Independent local receipt supplied.',
+      evidence: detail.criteria.map((criterion: { id: string }) => ({
+        criterion_id: criterion.id,
+        result: 'pass',
+        summary: 'Check passed.',
+        references,
+      })),
+    });
+    return { ticket, submission: result.submission };
+  };
+  const config = {
+    runtime: fileURLToPath(new URL('../src/runtime.ts', import.meta.url)),
+    storageAdapter: 'sqlite',
+    sqlite,
+    ledger: join(directory, 'dispatch.sqlite'),
+    codexPath: process.execPath,
+    reviewModel: 'test-only',
+    targets: { local: { workspaceRoot, reviewerId: f.other.id } },
+  };
+  let launches = 0;
+  let onReview: (input: string) => Promise<void | { decision: string; feedback: string }> = async () => {};
+  const invokeCodex = async (_binary: string, args: string[], _cwd: string, input?: string) => {
+    if (args.includes('login')) return { stdout: 'Logged in using ChatGPT\n', stderr: '' };
+    launches++;
+    const verdict = await onReview(input!);
+    return {
+      stdout: [
+        { type: 'turn.started' },
+        {
+          type: 'item.completed',
+          item: {
+            type: 'agent_message',
+            text: JSON.stringify({
+              name: 'ticket_review',
+              arguments: verdict ?? {
+                decision: 'approve',
+                feedback: 'The receipt independently supports the criterion.',
+              },
+            }),
+          },
+        },
+        { type: 'turn.completed' },
+      ]
+        .map((event) => JSON.stringify(event))
+        .join('\n'),
+      stderr: '',
+    };
+  };
+  const dependencies = {
+    createRuntime,
+    invokeCodex,
+    report: (event: string, data: { code?: string }) => events.push({ event, ...data }),
+  };
+  const host = async () => {
+    const instance = await createReviewHost(config, dependencies);
+    hosts.push(instance);
+    return instance;
+  };
+  return {
+    adapters,
+    f,
+    directory,
+    config,
+    dependencies,
+    workspaceRoot,
+    enroll,
+    submit,
+    host,
+    events,
+    launches: () => launches,
+    onReview: (callback: typeof onReview) => {
+      onReview = callback;
+    },
+  };
+}
+
+it('discovers existing and future enrollments with one config and deduplicates after restart', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  let host = await s.host();
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 0 });
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
+  assert.equal(s.launches(), 1);
+  await host.close();
+  host = await s.host();
+  await host.runOnce();
+  assert.equal(s.launches(), 1);
+  assert.equal(
+    (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
+    1,
+  );
+  const future = await fixture(s.adapters);
+  await s.enroll(future);
+  const queued = await s.submit(future);
+  assert.deepEqual(await host.runOnce(), { projects: 2, issues: 0 });
+  assert.equal((await future.read(queued.ticket.id)).ticket.status, 'done');
+  assert.equal(s.launches(), 2);
+  const health = await s.adapters.storage.reviewDispatch!(future.project.id);
+  assert.ok(health!.heartbeat_at);
+  assert.equal(health!.issue, null);
+});
+
+it('attributes a missing-evidence rejection to the verifier and fences an unsupported approval', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const first = await s.submit(s.f, ['.review-evidence/absent.txt']);
+  const host = await s.host();
+  const feedback = 'I verified the cited receipt is missing.';
+  s.onReview(async (input) => {
+    assert.match(input, /Evidence preflight: Supply a readable evidence receipt/);
+    return { decision: 'request_changes', feedback };
+  });
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 0 });
+  assert.equal(s.launches(), 1);
+  const reviews = await s.adapters.storage.find('reviews', { where: { submission_id: first.submission.id } });
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0]?.feedback, feedback);
+  assert.equal((await s.f.read(first.ticket.id)).ticket.status, 'ready');
+
+  const next = await s.submit(s.f, ['.review-evidence/absent.txt']);
+  s.onReview(async () => ({ decision: 'approve', feedback: 'Unsupported approval.' }));
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 1 });
+  assert.equal(s.launches(), 2);
+  assert.equal((await s.f.read(next.ticket.id)).ticket.status, 'in_review');
+  assert.deepEqual(
+    await s.adapters.storage.find('reviews', { where: { submission_id: next.submission.id } }),
+    [],
+  );
+});
+
+it('isolates unauthorized targets and preserves a blocked ticket issue beside a successful review', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f, 'unapproved');
+  const unauthorized = await s.submit(s.f);
+  const allowed = await fixture(s.adapters);
+  await s.enroll(allowed);
+  const manual = await s.submit(allowed, ['https://example.test/private-evidence']);
+  const ready = await s.submit(allowed);
+  const host = await s.host();
+  assert.deepEqual(await host.runOnce(), { projects: 2, issues: 2 });
+  assert.equal((await s.f.read(unauthorized.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await allowed.read(manual.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await allowed.read(ready.ticket.id)).ticket.status, 'done');
+  assert.equal(s.launches(), 1);
+  assert.equal((await s.adapters.storage.reviewDispatch!(s.f.project.id))!.issue, 'TARGET_NOT_AUTHORIZED');
+  assert.equal(
+    (await s.adapters.storage.reviewDispatch!(allowed.project.id))!.issue,
+    'REVIEW_EVIDENCE_INCOMPLETE',
+  );
+  await host.close();
+  const restarted = await s.host();
+  await restarted.runOnce();
+  assert.equal(s.launches(), 1);
+  assert.equal(
+    (await s.adapters.storage.reviewDispatch!(allowed.project.id))!.issue,
+    'REVIEW_EVIDENCE_INCOMPLETE',
+  );
+  assert.ok(s.events.every(({ code }) => code === undefined || /^[A-Z_]+$/.test(code)));
+});
+
+it('rejects evidence directory redirects before provider send and validates --check without reviewing', async (t) => {
+  const s = await setup(t);
+  const evidenceRoot = await s.enroll(s.f);
+  await s.submit(s.f);
+  await rm(evidenceRoot, { recursive: true });
+  const outside = join(s.directory, 'outside');
+  await mkdir(outside);
+  await writeFile(join(outside, 'receipt.txt'), 'private cross-project sentinel');
+  await symlink(outside, evidenceRoot, process.platform === 'win32' ? 'junction' : 'dir').catch((error) => {
+    if (error.code !== 'EPERM') throw error;
+    t.diagnostic(
+      'Directory links are unavailable in this sandbox; verified the missing evidence-root rejection.',
+    );
+  });
+  const host = await s.host();
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 1 });
+  assert.equal(s.launches(), 0);
+  assert.equal((await s.adapters.storage.reviewDispatch!(s.f.project.id))!.issue, 'EVIDENCE_UNAVAILABLE');
+  await host.close();
+  const configFile = join(s.directory, 'host.json');
+  await writeFile(configFile, JSON.stringify(s.config));
+  await main(['--config', configFile, '--check'], s.dependencies);
+  assert.equal(s.launches(), 0);
+  const prior = process.exitCode;
+  try {
+    await main(['--config', configFile, '--once'], s.dependencies);
+    assert.equal(process.exitCode, 1);
+  } finally {
+    process.exitCode = prior;
+  }
+});
+
+it('isolates a provider launch failure and keeps private diagnostics out of project health', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const failed = await s.submit(s.f);
+  const next = await fixture(s.adapters);
+  await s.enroll(next);
+  const successful = await s.submit(next);
+  s.onReview(async (input) => {
+    if (input.includes(failed.ticket.key))
+      throw new ReviewLaunchError({ code: 'ENOENT', message: 'private-provider-sentinel' });
+  });
+  const host = await s.host();
+  assert.deepEqual(await host.runOnce(), { projects: 2, issues: 1 });
+  assert.equal((await s.f.read(failed.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await next.read(successful.ticket.id)).ticket.status, 'done');
+  assert.equal((await s.adapters.storage.reviewDispatch!(s.f.project.id))!.issue, 'PROVIDER_UNAVAILABLE');
+  assert.doesNotMatch(JSON.stringify(s.events), /private-provider-sentinel/);
+});
+
+it('keeps every enrollment heartbeat current while a provider review is pending', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  await s.submit(s.f);
+  const idle = await fixture(s.adapters);
+  await s.enroll(idle);
+  const launched = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  s.onReview(async () => {
+    launched.resolve();
+    await release.promise;
+  });
+  let clock = Date.now();
+  const prior = await s.adapters.storage.reviewDispatch!(s.f.project.id);
+  await s.adapters.storage.heartbeatReviewDispatch!(
+    s.f.project.id,
+    prior!.generation,
+    new Date(clock).toISOString(),
+    'PROVIDER_UNAVAILABLE',
+  );
+  Object.assign(s.dependencies, { now: () => clock });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const host = await s.host();
+  const running = host.runOnce();
+  try {
+    await launched.promise;
+    clock += 65_000;
+    t.mock.timers.tick(65_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const project of [s.f.project, idle.project]) {
+      const health = await s.adapters.storage.reviewDispatch!(project.id);
+      assert.equal(health!.heartbeat_at, new Date(clock).toISOString());
+      if (project.id === s.f.project.id) assert.equal(health!.issue, 'PROVIDER_UNAVAILABLE');
+    }
+  } finally {
+    release.resolve();
+    await running;
+  }
+});
+
+it('revokes an in-flight result and reviews afresh after re-enrollment instead of replaying its decision', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  const before = await s.adapters.storage.reviewDispatch!(s.f.project.id);
+  s.onReview(async () => {
+    await s.f.call(s.f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+    await s.f.call(s.f.admin.id, 'project_dispatcher_register', {
+      review_dispatch: 'automatic',
+      dispatch_target: 'local',
+    });
+  });
+  const host = await s.host();
+  await host.runOnce();
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'in_review');
+  const after = await s.adapters.storage.reviewDispatch!(s.f.project.id);
+  assert.notEqual(after!.generation, before!.generation);
+  assert.equal(after!.heartbeat_at, null);
+  await host.close();
+  s.onReview(async () => {});
+  const restarted = await s.host();
+  await restarted.runOnce();
+  assert.equal(s.launches(), 2);
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
+  assert.equal(
+    (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
+    1,
+  );
+});
+
+it('captures the operator PostgreSQL database once for discovery and scoped runtimes', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  const previous = process.env.DATABASE_URL;
+  const selected = 'postgres://operator-selected.invalid/tickets';
+  process.env.DATABASE_URL = selected;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previous;
+  });
+  const environments: NodeJS.ProcessEnv[] = [];
+  const host = await createReviewHost(
+    { ...s.config, storageAdapter: 'postgres' },
+    {
+      ...s.dependencies,
+      createRuntime(environment: NodeJS.ProcessEnv) {
+        environments.push({ ...environment });
+        return createRuntime({ ...environment, STORAGE_ADAPTER: 'sqlite', SQLITE_PATH: s.config.sqlite });
+      },
+    },
+  );
+  try {
+    process.env.DATABASE_URL = 'postgres://different.invalid/tickets';
+    await host.runOnce();
+    assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
+    assert.equal(environments.length, 2);
+    assert.ok(
+      environments.every(
+        (environment) => environment.STORAGE_ADAPTER === 'postgres' && environment.DATABASE_URL === selected,
+      ),
+    );
+    assert.ok(environments[1]!.BINDING_REVIEW_GENERATION);
+  } finally {
+    await host.close();
+  }
+});
+
+it('rejects project-owned host configuration, executables, database and ledger paths', async (t) => {
+  const s = await setup(t);
+  const controlled = join(s.workspaceRoot, 'controlled.bin');
+  await writeFile(controlled, 'project-controlled');
+  for (const key of ['runtime', 'codexPath', 'sqlite', 'ledger']) {
+    await assert.rejects(
+      createReviewHost({ ...s.config, [key]: controlled }, s.dependencies),
+      /outside target workspaces/,
+    );
+  }
+  const configFile = join(s.workspaceRoot, 'host.json');
+  await writeFile(configFile, JSON.stringify(s.config));
+  await assert.rejects(
+    main(['--config', configFile, '--check'], s.dependencies),
+    /outside target workspaces/,
+  );
+  assert.equal(s.launches(), 0);
+});

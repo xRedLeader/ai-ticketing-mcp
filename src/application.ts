@@ -88,6 +88,8 @@ export interface ApplicationOptions {
   countReferenceTokens?: (text: string) => number;
   referenceTokenMetrics?: boolean;
   autoAssignProjects?: readonly string[];
+  bindingReviewProjectId?: string;
+  bindingReviewGeneration?: string;
   github?: GitHubConfiguration & { provider: GitHubProvider };
   webhook?: WebhookTarget;
   executionRecipes?: readonly ExecutionRecipeRegistration[];
@@ -160,6 +162,8 @@ export class Application {
   private countTokens: (text: string) => number;
   private referenceTokenMetrics: boolean;
   private readonly autoAssignProjects: ReadonlySet<string>;
+  private readonly bindingReviewProjectId?: string;
+  private readonly bindingReviewGeneration?: string;
   private readonly github?: GitHubConfiguration & { provider: GitHubProvider };
   private readonly webhook?: WebhookTarget;
   private readonly executionRecipes = new Map<string, ExecutionRecipeRegistration>();
@@ -178,6 +182,19 @@ export class Application {
     token_accounting_failures: 0,
   };
   constructor(options: ApplicationOptions) {
+    ensure(
+      options.bindingReviewProjectId === undefined || uuid.test(options.bindingReviewProjectId),
+      'INVALID_CONFIG',
+      'Binding reviews require an exact project UUID.',
+    );
+    this.bindingReviewProjectId = options.bindingReviewProjectId;
+    ensure(
+      options.bindingReviewGeneration === undefined ||
+        (options.bindingReviewProjectId !== undefined && uuid.test(options.bindingReviewGeneration)),
+      'INVALID_CONFIG',
+      'An enrolled dispatcher requires a project UUID and a registration generation UUID.',
+    );
+    this.bindingReviewGeneration = options.bindingReviewGeneration;
     const projects = options.autoAssignProjects ?? [];
     ensure(
       projects.every((id) => uuid.test(id) || (id === '*' && projects.length === 1)),
@@ -316,6 +333,64 @@ export class Application {
       'Storage does not support this project scheduling policy.',
     );
     return policy;
+  }
+  private async reviewDispatch(reader: Reader, project: Project) {
+    const registration = await reader.reviewDispatch?.(project.id);
+    if (
+      !registration ||
+      project.policy !== 'independent' ||
+      project.reviewer_actor_id !== registration.reviewer_id
+    )
+      return { mode: 'manual' as const };
+    return {
+      mode: 'automatic' as const,
+      target: registration.target,
+      heartbeat_at: registration.heartbeat_at,
+      issue: registration.issue,
+      stale:
+        !registration.heartbeat_at || Date.parse(registration.heartbeat_at) <= this.now().getTime() - 60_000,
+    };
+  }
+  private async registerReviewDispatch(
+    tx: Transaction,
+    project: Project,
+    actor: Actor,
+    target: string | null,
+  ) {
+    ensure(
+      tx.reviewDispatch && tx.setReviewDispatch,
+      'UNSUPPORTED_REVIEW_DISPATCH',
+      'Storage does not support automatic review dispatcher enrollment.',
+    );
+    const current = await tx.reviewDispatch(project.id);
+    if (target) {
+      ensure(
+        project.policy === 'independent' && project.reviewer_actor_id,
+        'REVIEWER_REQUIRED',
+        'Automatic review requires an independent project with a selected agent reviewer.',
+      );
+      const reviewer = await this.actor(project.reviewer_actor_id, tx);
+      const member = await tx.get('members', `${project.id}:${reviewer.id}`);
+      ensure(
+        reviewer.kind === 'agent' && (member?.role === 'verifier' || member?.role === 'admin'),
+        'INVALID_REVIEWER',
+        'Automatic review requires the selected reviewer to be a registered agent with verifier or admin access.',
+      );
+      if (current?.reviewer_id !== reviewer.id || current.target !== target) {
+        await tx.setReviewDispatch(project.id, reviewer.id, target);
+        await this.event(tx, project, actor, 'project.dispatcher_registered', project.id, {
+          reviewer_actor_id: reviewer.id,
+          dispatch_target: target,
+        });
+      }
+    } else if (current) {
+      await tx.setReviewDispatch(project.id, null, null);
+      await this.event(tx, project, actor, 'project.dispatcher_disabled', project.id, {
+        reviewer_actor_id: current.reviewer_id,
+        dispatch_target: current.target,
+      });
+    }
+    return this.reviewDispatch(tx, project);
   }
   private githubStatus(observation: GitHubObservation): GitHubCIStatus {
     const configuration = this.github!;
@@ -3374,9 +3449,14 @@ export class Application {
     if (operation === 'ticket_github_refresh') return this.refreshGithub(actorId, input);
     const roles: Role[] = ['contributor', 'admin'];
     if (
-      ['project_update', 'member_set', 'run_cancel', 'knowledge_promote', 'knowledge_withdraw'].includes(
-        operation,
-      )
+      [
+        'project_update',
+        'project_dispatcher_register',
+        'member_set',
+        'run_cancel',
+        'knowledge_promote',
+        'knowledge_withdraw',
+      ].includes(operation)
     )
       roles.splice(0, roles.length, 'admin');
     if (operation === 'ticket_review') roles.splice(0, roles.length, 'verifier', 'admin');
@@ -3669,10 +3749,17 @@ export class Application {
               role: 'verifier',
             });
           await this.event(tx, created, actor, 'project.created', created.id);
-          return created;
+          return data.review_dispatch
+            ? {
+                ...created,
+                review_dispatch: await this.registerReviewDispatch(tx, created, actor, data.dispatch_target!),
+              }
+            : created;
         }
         case 'project_update': {
           this.version(project, input.expected_revision);
+          const previousPolicy = project.policy;
+          const previousReviewer = project.reviewer_actor_id;
           ensure(
             (input.policy ?? project.policy) !== 'independent' ||
               project.policy === 'independent' ||
@@ -3710,10 +3797,24 @@ export class Application {
             if (input.scheduling_policy) project.scheduling_policy = input.scheduling_policy;
             else delete project.scheduling_policy;
           }
+          if (project.policy !== previousPolicy || project.reviewer_actor_id !== previousReviewer) {
+            const registration = await tx.reviewDispatch?.(project.id);
+            if (registration) await this.registerReviewDispatch(tx, project, actor, null);
+          }
           project.revision++;
           await this.event(tx, project, actor, 'project.updated', project.id, { revision: project.revision });
           return project;
         }
+        case 'project_dispatcher_register':
+          return {
+            project_id: project.id,
+            review_dispatch: await this.registerReviewDispatch(
+              tx,
+              project,
+              actor,
+              input.review_dispatch === 'automatic' ? input.dispatch_target : null,
+            ),
+          };
         case 'member_set': {
           await this.actor(input.actor_id, tx);
           const member = {
@@ -4557,15 +4658,24 @@ export class Application {
       }
       case 'ticket_review': {
         this.version(ticket, input.expected_revision);
-        if (input.automatic)
+        if (input.automatic) {
+          const enrollment = await tx.reviewDispatch?.(project.id);
+          ensure(
+            this.bindingReviewGeneration === enrollment?.generation &&
+              (!enrollment ||
+                (project.id === this.bindingReviewProjectId && enrollment.reviewer_id === actor.id)),
+            'FORBIDDEN',
+            'This automatic reviewer registration is no longer current.',
+          );
           ensure(
             project.policy === 'independent' &&
               project.reviewer_actor_id === actor.id &&
               actor.kind === 'agent' &&
-              input.decision === 'request_changes',
+              (input.decision === 'request_changes' || this.bindingReviewProjectId === project.id),
             'FORBIDDEN',
-            'Automatic review requires the current assigned agent and cannot approve submissions.',
+            'Automatic review requires the assigned agent and project authorization for approvals.',
           );
+        }
         ensure(ticket.status === 'in_review', 'INVALID_TRANSITION', 'Ticket is not awaiting review.');
         const submission = await tx.get('submissions', input.submission_id);
         ensure(
@@ -5154,6 +5264,7 @@ export class Application {
         });
         return {
           project,
+          review_dispatch: await this.reviewDispatch(this.storage, project),
           members: await Promise.all(
             members.map(async (member) => {
               const identity = await this.actor(member.actor_id);

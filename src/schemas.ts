@@ -13,6 +13,10 @@ const page = { limit: z.int().min(1).max(100).default(10), offset: z.int().min(0
 const maxTokens = z.int().min(512).max(32768);
 const criteria = z.array(text.max(1000)).min(1).max(50);
 const schedulingPolicy = z.enum(['priority_age', 'unblocking']);
+const dispatchTarget = z
+  .string()
+  .regex(/^[a-z][a-z0-9_-]{0,63}$/)
+  .describe('Operator-defined dispatcher target alias.');
 const checkpointFields = {
   progress: text.max(16000),
   remaining: z.array(text.max(2000)).max(50).default([]),
@@ -227,10 +231,16 @@ export const schemas = {
       instructions: z.string().max(16000).default(''),
       policy: z.enum(['self', 'independent', 'human']).default('independent'),
       reviewer_actor_id: id.optional().describe('Registered reviewer required for independent review.'),
+      review_dispatch: z.literal('automatic').optional(),
+      dispatch_target: dispatchTarget.optional(),
       scheduling_policy: schedulingPolicy.optional(),
       execution_hints: executionHintsSchema.optional(),
     })
-    .strict(),
+    .strict()
+    .refine((value) => !!value.review_dispatch === !!value.dispatch_target, {
+      message: 'Automatic review requires review_dispatch and dispatch_target together.',
+      path: ['dispatch_target'],
+    }),
   project_update: z
     .object({
       ...project,
@@ -244,6 +254,18 @@ export const schemas = {
       execution_hints: executionHintsSchema.optional(),
     })
     .strict(),
+  project_dispatcher_register: z
+    .object({
+      ...project,
+      ...mutation,
+      review_dispatch: z.enum(['automatic', 'manual']),
+      dispatch_target: dispatchTarget.optional(),
+    })
+    .strict()
+    .refine((value) => (value.review_dispatch === 'automatic') === !!value.dispatch_target, {
+      message: 'Provide dispatch_target only for automatic review.',
+      path: ['dispatch_target'],
+    }),
   member_set: z
     .object({
       ...project,
@@ -562,10 +584,12 @@ export const descriptions: Record<Operation, string> = {
   ticket_github_refresh:
     'Link or refresh a configured repository PR and read immutable checks for its exact head SHA.',
   project_list: 'List accessible projects.',
-  project_get: 'Read project instructions, policy and members.',
+  project_get: 'Read project instructions, policy, members and automatic review dispatcher health.',
   project_create:
-    'Create a project. Independent review requires reviewer_actor_id. Requires system administrator access.',
+    'Create a project. Independent review requires reviewer_actor_id. Opt in with review_dispatch automatic and an operator-defined dispatch_target alias. Requires system administrator access.',
   project_update: 'Update project instructions or policy with revision protection. Requires project admin.',
+  project_dispatcher_register:
+    'Project admin only. Enroll the selected independent agent reviewer with review_dispatch automatic and an operator-defined dispatch_target alias, or disable with manual. Retry the same request with the same idempotency key.',
   member_set:
     'Grant a registered identity a project role, or remove it with role none. The last admin cannot be removed. Requires project admin.',
   tickets_create:

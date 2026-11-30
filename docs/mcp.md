@@ -33,7 +33,7 @@ Use the [execution companion](execution-companion.md) to configure registered sc
 
 | Group                      | Tools                                                                                                                   |
 | -------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Projects                   | `project_list`, `project_get`, `project_create`, `project_update`, `member_set`                                         |
+| Projects                   | `project_list`, `project_get`, `project_create`, `project_update`, `project_dispatcher_register`, `member_set`          |
 | Research                   | `spike_schedule`, `spike_list`, `spike_get`, `spike_claim`, `spike_complete`                                            |
 | Ideas                      | `idea_create`, `idea_list`, `idea_get`, `idea_triage`                                                                   |
 | Tickets                    | `tickets_create`, `ticket_list`, `ticket_get`, `ticket_update`, `ticket_transition`, `ticket_link`, `ticket_history`    |
@@ -61,6 +61,8 @@ Ticket lifecycle: `backlog → ready → in_progress → in_review → done`, pl
 Requirement edits revoke claims and invalidate affected reviews, completed dependent tickets, and parent approvals. Metadata edits still increment the ticket revision. Read current state after a revision conflict. Questions marked blocking prevent claims and submissions until an answer references their identifier. Checkpoints are immutable notes, and complete history can be paged with `ticket_history`.
 
 ## Independent review
+
+To start automatic reviews on a configured host, supply `review_dispatch: "automatic"` and its `dispatch_target` alias on `project_create`. Existing project admins can use `project_dispatcher_register` in the full profile. Both routes use the project's assigned agent verifier. Every member can check `project_get.review_dispatch` for the target, last heartbeat and current issue. Repeating enrollment for the same assignment preserves its health and pending work. [Host configuration and enrollment](operations.md#enroll-projects-on-a-shared-review-host)
 
 New independent projects (the default policy) require `reviewer_actor_id` for a registered identity. `project_create` grants it verifier access unless it already owns the project. When enabling independent review with `project_update`, grant and select a verifier or admin first. Select a replacement before removing the selected reviewer's access. Existing independent projects without a selection and old idempotent receipts remain valid. The local dispatcher requires the assigned agent to have verifier or admin access. [Dispatcher setup](operations.md#automatic-local-independent-review)
 
