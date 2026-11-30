@@ -42,9 +42,26 @@ services:
       HOME: /tmp
       HF_HUB_OFFLINE: '1'
       DO_NOT_TRACK: '1'
-    command: ['headroom', 'proxy', '--host', '127.0.0.1', '--port', '8787', '--no-optimize', '--no-cache', '--no-ccr']
+    command:
+      [
+        'headroom',
+        'proxy',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        '8787',
+        '--no-optimize',
+        '--no-cache',
+        '--no-ccr',
+      ]
     healthcheck:
-      test: ['CMD', 'python', '-c', "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=4)"]
+      test:
+        [
+          'CMD',
+          'python',
+          '-c',
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=4)",
+        ]
       interval: 30s
       timeout: 5s
       retries: 5
@@ -72,8 +89,17 @@ services:
       - reviewer_ledger:/var/lib/ticketing-review
       - ${TICKETING_STATE}/review-host.json:/etc/ticketing-review.json:ro
       - ${TICKETING_STATE}/review-projects:/srv/review-projects:ro
-    entrypoint: ['node', '/app/examples/review-dispatch-host.mjs']
-    command: ['--config', '/etc/ticketing-review.json']
+    entrypoint: ['/bin/sh', '/app/start-reviewer.sh']
+    command: ['watch']
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'test -s /tmp/review-host.pid && grep -qx node "/proc/$$(cat /tmp/review-host.pid)/comm"',
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 2
 volumes:
   reviewer_auth:
   reviewer_ledger:
