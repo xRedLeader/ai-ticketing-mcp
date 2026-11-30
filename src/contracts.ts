@@ -62,6 +62,29 @@ export interface ReviewDispatch {
   backlog: 'future_only' | 'include_pending';
   after_event_seq: number;
 }
+export interface ReviewWatcher {
+  project_id: string;
+  source: 'shared' | 'standalone';
+  instance_id: string;
+  reviewer_id: string;
+  authority: 'binding' | 'advisory' | 'none';
+  state: 'healthy' | 'offline' | 'disabled' | 'yielded';
+  observed_at: string;
+  generation: string | null;
+  active: boolean;
+  conflict_at: string | null;
+  issue:
+    | 'PROVIDER_UNAVAILABLE'
+    | 'REVIEW_WATCHER_BUSY'
+    | 'REVIEW_FAILED'
+    | 'RECORD_FAILED'
+    | 'REVIEW_DISPATCH_ERROR'
+    | null;
+}
+export type ReviewWatcherObservation = Omit<ReviewWatcher, 'conflict_at' | 'active' | 'issue'> & {
+  active?: boolean;
+  issue?: ReviewWatcher['issue'];
+};
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
   id: string;
@@ -646,6 +669,7 @@ export interface Query<T> {
   offset?: number;
 }
 export interface Reader {
+  reviewWatchers?(projectId: string): Promise<ReviewWatcher[]>;
   pendingReviewCount?(projectId: string): Promise<number>;
   reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
   /** Enrolled projects only, ordered by project_id with an exclusive cursor. */
@@ -679,6 +703,7 @@ export interface Reader {
   find<K extends Table>(table: K, query?: Query<Tables[K]>): Promise<Tables[K][]>;
 }
 export interface Transaction extends Reader {
+  setReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** null/null disables; an unchanged association preserves generation and health. */
   setReviewDispatch?(
     projectId: string,
@@ -703,6 +728,7 @@ export interface Transaction extends Reader {
   remove<K extends Table>(table: K, id: string): Promise<void>;
 }
 export interface StorageAdapter extends Reader {
+  observeReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** False when enrollment changed or was disabled before this host update. */
   heartbeatReviewDispatch?(
     projectId: string,

@@ -7,6 +7,8 @@ import {
   DomainError,
   type Actor,
   type Project,
+  type ReviewDispatch,
+  type ReviewWatcherObservation,
   type Ticket,
   type Idea,
   type Reader,
@@ -55,6 +57,7 @@ import {
 } from './contracts.js';
 import { resultSchemas, githubEvidenceSchema, executionResumeSchema } from './result-schemas.js';
 import { inspectMemory } from './memory.js';
+import { effectiveReviewRoute } from './review-route.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
 import { serializeSuccessEnvelope } from './envelope.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
@@ -334,8 +337,8 @@ export class Application {
     );
     return policy;
   }
-  private async reviewDispatch(reader: Reader, project: Project) {
-    const registration = await reader.reviewDispatch?.(project.id);
+  private async reviewDispatch(reader: Reader, project: Project, supplied?: ReviewDispatch | null) {
+    const registration = supplied === undefined ? await reader.reviewDispatch?.(project.id) : supplied;
     if (!registration || project.policy === 'self' || project.reviewer_actor_id !== registration.reviewer_id)
       return { mode: 'manual' as const };
     return {
@@ -352,6 +355,56 @@ export class Application {
       stale:
         !registration.heartbeat_at || Date.parse(registration.heartbeat_at) <= this.now().getTime() - 60_000,
     };
+  }
+  /** Trusted watcher boundary immediately before a provider call; never grants project consent. */
+  async beginReviewProvider(actorId: string, observation: ReviewWatcherObservation) {
+    return this.storage.transaction(observation.project_id, async (tx) => {
+      ensure(
+        tx.reviewWatchers && tx.setReviewWatcher,
+        'UNSUPPORTED_REVIEW_OBSERVATION',
+        'Storage must support watcher observations before managed provider dispatch.',
+      );
+      const actor = await this.actor(actorId, tx);
+      const project = await this.access(tx, actor, observation.project_id, ['verifier', 'admin']);
+      ensure(
+        actor.id === observation.reviewer_id &&
+          actor.kind === 'agent' &&
+          project.reviewer_actor_id === actor.id,
+        'FORBIDDEN',
+        'Only the selected agent reviewer can start this observed provider call.',
+      );
+      const enrollment = await tx.reviewDispatch?.(project.id);
+      if (observation.authority === 'none' || observation.state !== 'healthy') return false;
+      if (observation.source === 'standalone') {
+        if (enrollment || this.bindingReviewGeneration !== undefined || project.policy !== 'independent')
+          return false;
+        if (observation.authority === 'binding' && this.bindingReviewProjectId !== project.id) return false;
+      } else if (
+        !enrollment ||
+        this.bindingReviewProjectId !== project.id ||
+        enrollment.generation !== observation.generation ||
+        this.bindingReviewGeneration !== enrollment.generation ||
+        enrollment.authority !== observation.authority ||
+        enrollment.provider !== 'openai' ||
+        enrollment.evidence_scope !== 'submission_and_project_evidence'
+      )
+        return false;
+      const watchers = await tx.reviewWatchers(project.id);
+      const now = this.now().getTime();
+      // A stale heartbeat cannot prove an in-flight provider call has stopped.
+      if (
+        watchers.some((row) => row.active || (row.conflict_at && Date.parse(row.conflict_at) > now - 60_000))
+      )
+        return false;
+      await tx.setReviewWatcher({
+        ...observation,
+        state: 'healthy',
+        observed_at: this.timestamp(),
+        active: true,
+      });
+      const saved = (await tx.reviewWatchers(project.id)).find((row) => row.source === observation.source);
+      return saved?.instance_id === observation.instance_id && saved.active && !saved.conflict_at;
+    });
   }
   private reviewConsent(input: any) {
     ensure(
@@ -469,6 +522,20 @@ export class Application {
       }
     } else if (current) {
       await tx.setReviewDispatch(project.id, null, null);
+      if (tx.setReviewWatcher) {
+        const observed = (await tx.reviewWatchers!(project.id)).find((row) => row.source === 'shared');
+        await tx.setReviewWatcher({
+          project_id: project.id,
+          source: 'shared',
+          instance_id: observed?.instance_id ?? randomUUID(),
+          reviewer_id: current.reviewer_id,
+          authority: 'none',
+          state: 'disabled',
+          observed_at: this.timestamp(),
+          generation: current.generation,
+          active: observed?.active ?? false,
+        });
+      }
       await this.event(tx, project, actor, 'project.dispatcher_disabled', project.id, {
         reviewer_actor_id: current.reviewer_id,
         dispatch_target: current.target,
@@ -5094,6 +5161,25 @@ export class Application {
     bindContext = false,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (operation === 'project_get')
+      return this.storage.readSnapshot(async (reader) => {
+        const actor = await this.actor(actorId, reader);
+        const project = await this.access(reader, actor, input.project_id);
+        const registration = (await reader.reviewDispatch?.(project.id)) ?? null;
+        const observations = (await reader.reviewWatchers?.(project.id)) ?? [];
+        const members = await reader.find('members', { where: { project_id: project.id }, limit: 10001 });
+        const identities = [];
+        for (const member of members) {
+          const identity = await this.actor(member.actor_id, reader);
+          identities.push({ ...member, name: identity.name, kind: identity.kind });
+        }
+        return {
+          project,
+          review_dispatch: await this.reviewDispatch(reader, project, registration),
+          review_route: effectiveReviewRoute(project, registration, observations, this.now().getTime()),
+          members: identities,
+        };
+      });
     if (operation === 'project_dispatcher_preview')
       return this.storage.readSnapshot(async (reader) => {
         const actor = await this.actor(actorId, reader);
@@ -5395,22 +5481,6 @@ export class Application {
     }
     const project = await this.access(this.storage, actor, input.project_id);
     switch (operation) {
-      case 'project_get': {
-        const members = await this.storage.find('members', {
-          where: { project_id: project.id },
-          limit: 10001,
-        });
-        return {
-          project,
-          review_dispatch: await this.reviewDispatch(this.storage, project),
-          members: await Promise.all(
-            members.map(async (member) => {
-              const identity = await this.actor(member.actor_id);
-              return { ...member, name: identity.name, kind: identity.kind };
-            }),
-          ),
-        };
-      }
       case 'ticket_list':
         return {
           tickets: await this.storage.find('tickets', {

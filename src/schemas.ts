@@ -625,7 +625,7 @@ export const descriptions: Record<Operation, string> = {
   ticket_github_refresh:
     'Link or refresh a configured repository PR and read immutable checks for its exact head SHA.',
   project_list: 'List accessible projects.',
-  project_get: 'Read project instructions, policy, members and automatic review dispatcher health.',
+  project_get: 'Read project policy, verifier, members and observed review route.',
   project_create:
     'Create a project. Select a verifier for independent review; human policy always requires human final sign-off. Automatic routes require explicit authority, trigger, OpenAI packet/evidence consent and backlog choice plus project_dispatcher_preview with no project_id (zero pending). System admin only.',
   project_update:
