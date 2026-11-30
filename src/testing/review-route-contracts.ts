@@ -165,7 +165,7 @@ export function registerReviewRouteContractTests(name: string, factory: () => Pr
       assert.equal((await f.storage.reviewWatchers!(f.project.id)).length, 1);
     }));
   it(`${name}: shared consent distinguishes enrolled, healthy, blocked, offline and explicit disabled`, () =>
-    check(async (f) => {
+    check(async (f, a) => {
       await select(f);
       const enrollment = await enroll(f);
       assert.deepEqual(await route(f), {
@@ -209,6 +209,14 @@ export function registerReviewRouteContractTests(name: string, factory: () => Pr
       assert.ok(await f.storage.reviewDispatch!(f.project.id));
       assert.equal((await route(f)).health, 'disabled');
       assert.equal((await route(f)).authority, 'none');
+      const bound = createApplication({
+        ...a,
+        bindingReviewProjectId: f.project.id,
+        bindingReviewGeneration: enrollment.generation,
+        now: () => f.clock.now,
+      });
+      assert.equal(await bound.beginReviewProvider(f.other.id, shared), false);
+      assert.equal((await f.storage.reviewWatchers!(f.project.id))[0]!.active, false);
       await f.storage.observeReviewWatcher!(shared);
       assert.equal((await route(f)).health, 'disabled');
       await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
@@ -228,6 +236,22 @@ export function registerReviewRouteContractTests(name: string, factory: () => Pr
       );
       assert.equal((await route(f)).health, 'disabled');
       assert.equal(await f.storage.reviewDispatch!(f.project.id), null);
+      const replacement = await enroll(f);
+      assert.notEqual(replacement.generation, enrollment.generation);
+      const current = createApplication({
+        ...a,
+        bindingReviewProjectId: f.project.id,
+        bindingReviewGeneration: replacement.generation,
+        now: () => f.clock.now,
+      });
+      assert.equal(
+        await current.beginReviewProvider(f.other.id, {
+          ...shared,
+          generation: replacement.generation,
+          observed_at: f.clock.now.toISOString(),
+        }),
+        true,
+      );
     }));
   it(`${name}: watcher ownership preserves active calls across heartbeats, restarts and old observations`, () =>
     check(async (f, a) => {
@@ -304,6 +328,11 @@ export function registerReviewRouteContractTests(name: string, factory: () => Pr
       });
       assert.equal(await sharedApp.beginReviewProvider(f.other.id, shared), true);
       await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+      assert.equal(
+        (await f.storage.reviewWatchers!(f.project.id)).find((row) => row.source === 'shared')!.active,
+        true,
+      );
+      assert.equal(await sharedApp.beginReviewProvider(f.other.id, shared), false);
       assert.equal(
         (await f.storage.reviewWatchers!(f.project.id)).find((row) => row.source === 'shared')!.active,
         true,
