@@ -23,6 +23,7 @@ import {
   type SearchHit,
   type EmbeddingProfile,
   type SchedulingPolicy,
+  type ReviewDispatch,
 } from '../contracts.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
@@ -436,6 +437,38 @@ function repository(db: DatabaseSync): Transaction {
     return `"${key}"`;
   };
   return {
+    async reviewDispatch(projectId) {
+      const row = db.prepare('SELECT * FROM review_dispatches WHERE project_id=?').get(projectId);
+      return row ? (decode(row) as unknown as ReviewDispatch) : null;
+    },
+    async reviewDispatches(limit, afterProjectId) {
+      page(limit, 0);
+      return db
+        .prepare(
+          `SELECT * FROM review_dispatches${afterProjectId === undefined ? '' : ' WHERE project_id>?'} ORDER BY project_id LIMIT ?`,
+        )
+        .all(...(afterProjectId === undefined ? [] : [afterProjectId]), limit)
+        .map(decode) as unknown as ReviewDispatch[];
+    },
+    async setReviewDispatch(projectId, reviewerId, target) {
+      ensure(
+        (reviewerId === null) === (target === null),
+        'INVALID_INPUT',
+        'Reviewer and target must both be supplied or null.',
+      );
+      if (reviewerId === null) {
+        db.prepare('DELETE FROM review_dispatches WHERE project_id=?').run(projectId);
+        return;
+      }
+      ensure(
+        typeof target === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(target),
+        'INVALID_INPUT',
+        'Review target must be a configured alias.',
+      );
+      db.prepare(
+        'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation) VALUES(?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,heartbeat_at=NULL,issue=NULL WHERE review_dispatches.reviewer_id<>excluded.reviewer_id OR review_dispatches.target<>excluded.target',
+      ).run(projectId, reviewerId, target, randomUUID());
+    },
     async executionStatusCounts(projectId, ticketId) {
       return Object.fromEntries(
         db
@@ -773,6 +806,39 @@ class Handle {
   }
 }
 class SqliteStorage extends Handle implements StorageAdapter {
+  reviewDispatch(projectId: string) {
+    this.open();
+    return repository(this.db).reviewDispatch!(projectId);
+  }
+  reviewDispatches(limit: number, afterProjectId?: string) {
+    this.open();
+    return repository(this.db).reviewDispatches!(limit, afterProjectId);
+  }
+  async heartbeatReviewDispatch(
+    projectId: string,
+    generation: string,
+    heartbeatAt: string,
+    issue: string | null,
+  ) {
+    this.open();
+    ensure(
+      Number.isFinite(Date.parse(heartbeatAt)),
+      'INVALID_INPUT',
+      'Review heartbeat must be a timestamp.',
+    );
+    ensure(
+      issue === null || typeof issue === 'string',
+      'INVALID_INPUT',
+      'Review issue must be text or null.',
+    );
+    return write(
+      this.shared,
+      async (db) =>
+        db
+          .prepare('UPDATE review_dispatches SET heartbeat_at=?,issue=? WHERE project_id=? AND generation=?')
+          .run(heartbeatAt, issue, projectId, generation).changes === 1,
+    );
+  }
   executionStatusCounts(projectId: string, ticketId: string) {
     this.open();
     return repository(this.db).executionStatusCounts!(projectId, ticketId);
@@ -837,8 +903,16 @@ class SqliteStorage extends Handle implements StorageAdapter {
       try {
         db.exec('BEGIN');
         db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
-        const { get, find, unansweredQuestions, workCandidates, milestoneProgress, executionStatusCounts } =
-          repository(db);
+        const {
+          get,
+          find,
+          unansweredQuestions,
+          workCandidates,
+          milestoneProgress,
+          executionStatusCounts,
+          reviewDispatch,
+          reviewDispatches,
+        } = repository(db);
         const reader = {
           get,
           find,
@@ -846,6 +920,8 @@ class SqliteStorage extends Handle implements StorageAdapter {
           workCandidates,
           milestoneProgress,
           executionStatusCounts,
+          reviewDispatch,
+          reviewDispatches,
         };
         snapshotConnections.set(reader, { shared: this.shared, db });
         let result: T;
