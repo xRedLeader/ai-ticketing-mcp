@@ -58,6 +58,58 @@ See the [controlled SQLite upgrade procedure](controlled-sqlite-upgrades.md) for
 
 ## Automatic local independent review
 
+### Enroll projects on a shared review host
+
+Run one `ai-ticketing-review-host` service against the same ticket database as the MCP. An administrator can then enroll projects through MCP while the service is running. The host discovers enrolled projects and checks their existing `in_review` queues on each pass. Each eligible review uses the assigned verifier's identity and the host account's signed-in Codex allowance.
+
+1. Apply PostgreSQL migration 033 or SQLite migration 025. For SQLite use the [controlled upgrade procedure](controlled-sqlite-upgrades.md).
+2. Prepare a private config like the following. For PostgreSQL set `storageAdapter` to `postgres`, omit `sqlite`, and supply `DATABASE_URL` to the host process. Keep the config, executable, database and durable ledger outside the evidence workspaces.
+
+   ```json
+   {
+     "storageAdapter": "sqlite",
+     "sqlite": "/srv/ticketing/data/tickets.sqlite",
+     "ledger": "/srv/ticketing/state/automatic-reviews.sqlite",
+     "codexPath": "/opt/codex/bin/codex",
+     "reviewModel": "gpt-6.2-astra",
+     "reviewEffort": "high",
+     "targets": {
+       "astra": {
+         "workspaceRoot": "/srv/ticketing/review-projects",
+         "reviewerId": "11111111-1111-4111-8111-111111111111"
+       }
+     }
+   }
+   ```
+
+3. Replace the example paths and reviewer UUID. The operator controls each target's workspace root and project-key directories. For project `PILOT`, create `/srv/ticketing/review-projects/PILOT/.review-evidence/` and place only evidence approved for OpenAI there. Cite files as `.review-evidence/receipt.txt` in submissions. Reserve each directory for its matching project. When changing the recipient or evidence mapping, provision a new target alias and explicitly register it.
+4. Run `ai-ticketing-review-host --config /srv/ticketing/host.json --check` under the service account. This checks local sign-in and migrated storage. Start that command without `--check` under your service manager or Windows Task Scheduler. From a built checkout, `node examples/review-dispatch-host.mjs` is the equivalent executable. Use one instance and retain its ledger across restarts. Stop a project's existing standalone watcher before switching it to the shared host.
+5. Use the full MCP profile. Call `project_create` with the selected agent's `reviewer_actor_id`, `review_dispatch: "automatic"` and the approved `dispatch_target` alias. For an existing project, call `project_dispatcher_register` with `project_id`, `review_dispatch: "automatic"`, `dispatch_target` and an idempotency key. Enrollment authorizes review of current and future eligible submissions, including sending bounded evidence to OpenAI and recording binding decisions.
+
+Check `project_get.review_dispatch` after enrollment. A null heartbeat means the host has yet to acknowledge it. A heartbeat at least 60 seconds old sets `stale`. A fresh heartbeat and an `issue` code indicate the host is running but encountered a problem. Check the target mapping, assigned reviewer, evidence directory or pending submission as indicated. Use `ticket_history` with `kind: "reviews"` to verify the recorded actor, submission ID, decision and feedback. For scheduled diagnostics, `--once` scans enrolled projects and exits nonzero when a project reports an issue.
+
+To disable automatic review, call `project_dispatcher_register` with `review_dispatch: "manual"`, the project ID and a fresh idempotency key. Changing the project reviewer or review policy also clears enrollment. The host rechecks enrollment before sending evidence, and the server checks it again before committing a decision. Once a provider request has been sent, disabling enrollment can still prevent its decision from being recorded.
+
+On Windows, the following PowerShell example registers the shared host once for the current signed-in user. Use absolute paths to the Node 24+ executable, the built release and the private host config. The task starts immediately and at later logons.
+
+```powershell
+$reviewNode = 'C:\Tools\node24\node.exe'
+$reviewScript = 'C:\Ticketing\release\examples\review-dispatch-host.mjs'
+$reviewConfig = 'C:\Ticketing\private\host.json'
+& $reviewNode $reviewScript --config $reviewConfig --check
+if ($LASTEXITCODE) { throw 'Dispatcher preflight failed.' }
+$action = New-ScheduledTaskAction -Execute $reviewNode -Argument ('"{0}" --config "{1}"' -f $reviewScript, $reviewConfig)
+$account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName 'AI Ticketing Shared Review Host' -Action $action -Trigger $trigger -Settings $settings -User $account
+Start-ScheduledTask -TaskName 'AI Ticketing Shared Review Host'
+```
+
+### Standalone project watcher
+
+The `review_dispatch` field in `project_get` reports shared-host enrollment. Use the standalone launcher's own process and ledger to check a project still configured that way.
+
 `node examples/review-dispatch.mjs --config PATH` checks one project's `in_review` queue every five seconds, including submissions already waiting at startup. Use Node 24+ and the matching built SQLite runtime. The private JSON configuration has absolute paths `runtime` (the built `runtime.js`), `sqlite` (the live store), `ledger` (a private local SQLite file), `workspace` (the checkout), and `evidenceRoot` (a dedicated directory containing only publishable review evidence), plus `projectId` and `reviewerId` UUIDs. Set the project's `reviewer_actor_id` to the registered agent with verifier access.
 
 Both transports send the bounded review packet to OpenAI. Enable dispatch only for projects authorized to send that evidence. Choose the transport in the watcher's private configuration.

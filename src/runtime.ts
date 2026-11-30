@@ -78,6 +78,7 @@ export function createRuntime(env: NodeJS.ProcessEnv = process.env) {
       : [],
     referenceTokenMetrics: env.REFERENCE_TOKEN_METRICS === 'true',
     bindingReviewProjectId: env.BINDING_REVIEW_PROJECT_ID,
+    bindingReviewGeneration: env.BINDING_REVIEW_GENERATION,
     autoAssignProjects: env.CLAIM_AUTO_ASSIGN_PROJECTS?.trim()
       ? env.CLAIM_AUTO_ASSIGN_PROJECTS.split(',').map((id) => id.trim())
       : [],

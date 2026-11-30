@@ -72,6 +72,10 @@ export function openLedger(path) {
       db.exec('ALTER TABLE review_dispatch ADD COLUMN attempt_id TEXT');
     if (!columns.some((column) => column.name === 'binding_revision'))
       db.exec('ALTER TABLE review_dispatch ADD COLUMN binding_revision INTEGER');
+    if (!columns.some((column) => column.name === 'enrollment_generation'))
+      db.exec('ALTER TABLE review_dispatch ADD COLUMN enrollment_generation TEXT');
+    if (!columns.some((column) => column.name === 'failure_code'))
+      db.exec('ALTER TABLE review_dispatch ADD COLUMN failure_code TEXT');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -112,13 +116,18 @@ export async function scanReviews({
   reviewerId,
   review,
   bindingReviews = false,
+  enrollmentGeneration = null,
+  authorize = async () => {},
+  reportPending = () => {},
   report = () => {},
   now = Date.now,
 }) {
   const projectInput = { project_id: projectId };
   const execute = (name, input = {}) => app.execute(reviewerId, name, { ...projectInput, ...input });
   const stillAssigned = async () => {
-    const { project, members } = await execute('project_get');
+    await authorize();
+    const { project, members, review_dispatch: dispatch } = await execute('project_get');
+    if (enrollmentGeneration === null && dispatch?.mode === 'automatic') return false;
     return !reviewerRoute(
       project,
       members.find((member) => member.actor_id === reviewerId),
@@ -137,30 +146,34 @@ export async function scanReviews({
   const retryable = `((state='started' AND coalesce(lease_expires_at_ms, 0)<=:now)
     OR (state='failed' AND decision IS NULL AND retry_at_ms<=:now))`;
   const lookup =
-    db.prepare(`SELECT state, decision, attempts, reviewer_id, binding_revision, ${retryable} AS retryable
+    db.prepare(`SELECT state, decision, attempts, reviewer_id, binding_revision, enrollment_generation, failure_code, ${retryable} AS retryable
     FROM review_dispatch WHERE submission_id=:id`);
-  const replace = `((reviewer_id IS NOT NULL AND reviewer_id<>:reviewer)
+  const replace = `((enrollment_generation IS NOT :generation)
+    OR (reviewer_id IS NOT NULL AND reviewer_id<>:reviewer)
     OR (reviewer_id IS NULL AND state='decision')
     OR (binding_revision IS NOT :revision AND (state!='started' OR coalesce(lease_expires_at_ms,0)<=:now)))`;
   const claim = db.prepare(`INSERT INTO review_dispatch
-    (submission_id, state, reviewer_id, attempt_id, lease_expires_at_ms, binding_revision)
-    VALUES (:id, 'started', :reviewer, :attemptId, :expires, :revision)
+    (submission_id, state, reviewer_id, attempt_id, lease_expires_at_ms, binding_revision, enrollment_generation)
+    VALUES (:id, 'started', :reviewer, :attemptId, :expires, :revision, :generation)
     ON CONFLICT(submission_id) DO UPDATE SET state='started', decision=NULL,
       attempts=CASE WHEN ${replace} THEN 1 ELSE attempts+1 END,
-      reviewer_id=:reviewer, attempt_id=:attemptId, retry_at_ms=NULL, lease_expires_at_ms=:expires, binding_revision=:revision
+      reviewer_id=:reviewer, attempt_id=:attemptId, retry_at_ms=NULL, lease_expires_at_ms=:expires, binding_revision=:revision,
+      enrollment_generation=:generation, failure_code=NULL
     WHERE ${replace} OR (attempts<:max AND ${retryable})
     RETURNING attempts`);
-  const exhaust = db.prepare(`UPDATE review_dispatch SET state='failed', lease_expires_at_ms=NULL
+  const exhaust = db.prepare(`UPDATE review_dispatch SET state='failed', lease_expires_at_ms=NULL,
+    failure_code=coalesce(failure_code, 'REVIEW_INTERRUPTED')
     WHERE submission_id=:id AND state='started' AND attempts>=:max
       AND (reviewer_id IS NULL OR reviewer_id=:reviewer) AND ${retryable}`);
   const ownsAttempt = `submission_id=:id AND state='started' AND attempt_id=:attemptId
     AND lease_expires_at_ms>:now`;
   const renew = db.prepare(`UPDATE review_dispatch SET lease_expires_at_ms=:expires WHERE ${ownsAttempt}`);
   const settle = db.prepare(`UPDATE review_dispatch SET state=:state, decision=:decision,
-    retry_at_ms=:retryAt, lease_expires_at_ms=NULL WHERE ${ownsAttempt}`);
+    retry_at_ms=:retryAt, lease_expires_at_ms=NULL, failure_code=:failureCode WHERE ${ownsAttempt}`);
   const finish = db.prepare(
     `UPDATE review_dispatch SET state='finished', decision=:advice
-      WHERE submission_id=:id AND reviewer_id=:reviewer AND state='decision' AND decision=:decision AND binding_revision IS :revision`,
+      WHERE submission_id=:id AND reviewer_id=:reviewer AND state='decision' AND decision=:decision
+        AND binding_revision IS :revision AND enrollment_generation IS :generation`,
   );
   for (const item of pending) {
     const ticketInput = { ticket_id: item.id };
@@ -169,13 +182,18 @@ export async function scanReviews({
       items: [submission],
       next_evidence_offset: nextEvidence,
     } = await latest();
-    if (!submission || nextEvidence !== undefined || submission.actor_id === reviewerId) continue;
+    if (!submission || nextEvidence !== undefined || submission.actor_id === reviewerId) {
+      reportPending({ ticket: item.key, code: 'REVIEW_EVIDENCE_INCOMPLETE' });
+      continue;
+    }
     if (
       submission.evidence.some(({ references }) =>
         references.some((reference) => reference.startsWith('execution:')),
       )
-    )
+    ) {
+      reportPending({ ticket: item.key, code: 'REVIEW_NATIVE_EXECUTION' });
       continue;
+    }
     const id = submission.id;
     const revision = bindingReviews ? item.revision : null;
     if (bindingReviews && !Number.isSafeInteger(revision))
@@ -183,11 +201,16 @@ export async function scanReviews({
     const saved = lookup.get({ id, now: now() });
     const previous =
       saved &&
+      saved.enrollment_generation === enrollmentGeneration &&
       (saved.binding_revision === revision || (saved.state === 'started' && !saved.retryable)) &&
       (saved.reviewer_id === reviewerId || (saved.reviewer_id === null && saved.state !== 'decision'))
         ? saved
         : undefined;
-    if (previous && previous.state !== 'decision' && !previous.retryable) continue;
+    if (previous && previous.state !== 'decision' && !previous.retryable) {
+      if (previous.state === 'failed')
+        reportPending({ ticket: item.key, code: previous.failure_code ?? 'REVIEW_MANUAL_REQUIRED' });
+      continue;
+    }
     if (previous?.attempts >= maxAttempts && previous.state !== 'decision') {
       if (exhaust.run({ id, reviewer: reviewerId, now: now(), max: maxAttempts }).changes) {
         report('review_failed', {
@@ -198,6 +221,7 @@ export async function scanReviews({
           retryAt: null,
         });
       }
+      reportPending({ ticket: item.key, code: previous.failure_code ?? 'REVIEW_INTERRUPTED' });
       continue;
     }
     const detail = await execute('ticket_get', ticketInput);
@@ -221,6 +245,7 @@ export async function scanReviews({
         reviewer: reviewerId,
         attemptId,
         revision,
+        generation: enrollmentGeneration,
         now: claimedAt,
         expires: claimedAt + reviewLeaseMs,
         max: maxAttempts,
@@ -242,6 +267,8 @@ export async function scanReviews({
         }
       }, scanIntervalMs);
       try {
+        if (!(await stillAssigned()))
+          throw Object.assign(new Error('Review authority changed.'), { code: 'REVIEW_DISPATCH_REVOKED' });
         decision = await review({ detail, submission });
         if (
           !['approve', 'request_changes'].includes(decision?.decision) ||
@@ -255,7 +282,17 @@ export async function scanReviews({
           error instanceof ReviewLaunchError && transientLaunchCodes.has(error.code) && attempt < maxAttempts
             ? now() + scanIntervalMs * attempt
             : null;
-        if (!settle.run({ id, attemptId, now: now(), state: 'failed', decision: null, retryAt }).changes)
+        if (
+          !settle.run({
+            id,
+            attemptId,
+            now: now(),
+            state: 'failed',
+            decision: null,
+            retryAt,
+            failureCode: error?.code ?? 'REVIEW_ERROR',
+          }).changes
+        )
           continue;
         report('review_failed', {
           ticket: ticket.key,
@@ -278,6 +315,7 @@ export async function scanReviews({
           state: 'decision',
           decision: encoded,
           retryAt: null,
+          failureCode: null,
         }).changes
       ) {
         report('lease_lost', { ticket: ticket.key, submission: id, attempt });
@@ -298,7 +336,14 @@ export async function scanReviews({
       continue;
     if (!(await stillAssigned())) return;
     const finishDecision = (advice) =>
-      finish.run({ id, reviewer: reviewerId, decision: encoded, advice, revision });
+      finish.run({
+        id,
+        reviewer: reviewerId,
+        decision: encoded,
+        advice,
+        revision,
+        generation: enrollmentGeneration,
+      });
     if (decision.decision === 'approve' && !bindingReviews) {
       if (finishDecision(encoded).changes)
         report('approval_required', { ticket: ticket.key, submission: id });
@@ -500,6 +545,7 @@ export async function modelReview(config, { detail, submission }, request = fetc
     );
   }
   if (transport === 'codex-cli') return codexReview(config, instructions, input, invokeCodex);
+  await config.beforeReviewSend?.();
   const response = await request('https://api.openai.com/v1/responses', {
     method: 'POST',
     redirect: 'error',

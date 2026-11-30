@@ -264,7 +264,22 @@ const projectSummary = project.omit({
   event_seq: true,
   created_at: true,
 });
-const projectReceipt = projectSummary.extend({ reviewer_actor_id: id.optional() });
+const reviewDispatch = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('manual') }).strict(),
+  z
+    .object({
+      mode: z.literal('automatic'),
+      target: z.string(),
+      heartbeat_at: timestamp.nullable(),
+      issue: z.string().nullable(),
+      stale: z.boolean(),
+    })
+    .strict(),
+]);
+const projectReceipt = projectSummary.extend({
+  reviewer_actor_id: id.optional(),
+  review_dispatch: reviewDispatch.optional(),
+});
 const ticketSummary = ticket.omit({
   github_pull_request: true,
   execution_hints: true,
@@ -783,9 +798,11 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
   project_get: z.object({
     project,
     members: z.array(member.extend({ name: z.string(), kind: z.enum(['human', 'agent']) })),
+    review_dispatch: reviewDispatch,
   }),
   project_create: projectReceipt,
   project_update: projectReceipt,
+  project_dispatcher_register: z.object({ project_id: id, review_dispatch: reviewDispatch }),
   member_set: member.extend({ role: z.enum(['reader', 'contributor', 'verifier', 'admin', 'none']) }),
   tickets_create: z.object({ tickets: z.array(ticketReceipt) }),
   ticket_list: z.object({ tickets: z.array(ticketSummary) }),

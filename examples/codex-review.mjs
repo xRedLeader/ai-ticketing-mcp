@@ -146,6 +146,7 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       outputSchema,
       '-',
     ];
+    await config.beforeReviewSend?.();
     const { stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input);
     try {
       const events = stdout

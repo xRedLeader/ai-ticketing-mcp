@@ -17,6 +17,30 @@ import {
   scanReviews,
 } from '../examples/review-dispatch.mjs';
 
+it('leaves an enrolled project to its supervisor without launching the legacy reviewer', async () => {
+  const db = openLedger(':memory:');
+  let reads = 0;
+  try {
+    await scanReviews({
+      app: {
+        async execute(_actor: string, name: string) {
+          assert.equal(name, 'project_get');
+          reads++;
+          return { review_dispatch: { mode: 'automatic' } };
+        },
+      },
+      db,
+      projectId: 'enrolled',
+      reviewerId: 'verifier',
+      bindingReviews: true,
+      review: assert.fail,
+    });
+    assert.equal(reads, 1);
+  } finally {
+    db.close();
+  }
+});
+
 it('recovers an abruptly interrupted review and discards superseded feedback', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-restart-'));
   const ledgerPath = join(directory, 'review.sqlite');
@@ -504,6 +528,38 @@ it('sends only the bounded evidence packet to the tool-free review model', async
     await rm(privateFile, { force: true });
     await rmdir(evidenceRoot);
     await rmdir(directory);
+  }
+});
+
+it('revalidates authorization after packet assembly immediately before the provider send', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'review-send-guard-'));
+  const evidenceRoot = join(directory, 'evidence');
+  await mkdir(evidenceRoot);
+  await writeFile(join(evidenceRoot, 'receipt.txt'), 'authorized receipt');
+  try {
+    let checked = false;
+    await assert.rejects(
+      modelReview(
+        {
+          workspace: directory,
+          evidenceRoot,
+          async beforeReviewSend() {
+            checked = true;
+            throw Object.assign(new Error('revoked'), { code: 'REVIEW_DISPATCH_REVOKED' });
+          },
+        },
+        {
+          detail: { ticket: { title: 'Review', description: 'Check receipt' }, criteria: [], blockers: [] },
+          submission: { summary: 'Complete', evidence: [{ references: ['evidence/receipt.txt'] }] },
+        },
+        assert.fail,
+      ),
+      { code: 'REVIEW_DISPATCH_REVOKED' },
+    );
+    assert.equal(checked, true);
+  } finally {
+    assert.equal(dirname(directory), resolve(tmpdir()));
+    await rm(directory, { recursive: true, force: true });
   }
 });
 

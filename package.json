@@ -8,7 +8,8 @@
     "node": ">=24"
   },
   "bin": {
-    "ai-ticketing": "dist/cli.js"
+    "ai-ticketing": "dist/cli.js",
+    "ai-ticketing-review-host": "examples/review-dispatch-host.mjs"
   },
   "exports": {
     ".": "./dist/index.js",
@@ -20,6 +21,12 @@
   "files": [
     "dist",
     "migrations",
+    "examples/review-dispatch-host.mjs",
+    "examples/review-dispatch.mjs",
+    "examples/review-packet.mjs",
+    "examples/review-decision.schema.json",
+    "examples/codex-review.mjs",
+    "examples/scoped-review-tool.mjs",
     "README.md",
     "LICENSE",
     "NOTICE"
