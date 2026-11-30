@@ -36,7 +36,8 @@ assert.equal(
 );
 const redirect = await fetch(`http://localhost:${httpPort}/mcp?profile=worker`, { redirect: 'manual' });
 assert.equal(redirect.status, 308);
-assert.equal(redirect.headers.get('location'), `${base}/mcp?profile=worker`);
+// Caddy advertises its canonical HTTPS port; Docker maps that listener to the fixture's host port.
+assert.equal(redirect.headers.get('location'), 'https://localhost/mcp?profile=worker');
 const unauthenticated = await fetch(`${base}/mcp`, { method: 'POST' });
 assert.equal(unauthenticated.status, 401);
 const challenge = extractWWWAuthenticateParams(unauthenticated);

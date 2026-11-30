@@ -41,12 +41,36 @@ it(
     const docker = async (...args: string[]) =>
       (await exec('docker', args, { windowsHide: true, timeout: 60000 })).stdout.trim();
     try {
+      const caddyFile = join(directory, 'Caddyfile');
+      await writeFile(caddyFile, 'http://localhost {\n  respond "Starting fixture" 503\n}\n');
+      await docker(
+        'run',
+        '-d',
+        '--name',
+        name,
+        '--add-host',
+        'host.docker.internal:host-gateway',
+        '-p',
+        '127.0.0.1::443',
+        '-p',
+        '127.0.0.1::80',
+        '-e',
+        'TICKETING_DOMAIN=localhost',
+        '-e',
+        'LOGIN_DOMAIN=https://127.0.0.1',
+        '-v',
+        `${directory.replaceAll('\\', '/')}/Caddyfile:/etc/caddy/Caddyfile:ro`,
+        '-v',
+        `${dataVolume}:/data`,
+        '-v',
+        `${configVolume}:/config`,
+        'caddy:2',
+      );
+      const tlsPort = Number((await docker('port', name, '443/tcp')).split(':').at(-1));
+      const httpPort = Number((await docker('port', name, '80/tcp')).split(':').at(-1));
       await adapters.storage.migrate();
       await adapters.search.configure(testEmbeddings.profile);
       const f = await fixture(adapters, 'self');
-      const reservation = createServer();
-      const tlsPort = await listen(reservation, '127.0.0.1');
-      await close(reservation);
       const base = `https://localhost:${tlsPort}`;
       const issuer = `https://127.0.0.1:${tlsPort}/realms/ticketing`;
       const keys = await generateKeyPair('RS256');
@@ -85,40 +109,26 @@ it(
       assert.equal(production.split('keycloak:8080').length, 2);
       // Fixture IP clients omit SNI; a test-only default selects the login certificate, preserving both production site blocks.
       await writeFile(
-        join(directory, 'Caddyfile'),
+        caddyFile,
         '{\n  default_sni 127.0.0.1\n}\n' +
           production
             .replace('app:3000', `host.docker.internal:${appPort}`)
             .replace('keycloak:8080', `host.docker.internal:${keyPort}`),
       );
-      await docker(
-        'run',
-        '-d',
-        '--name',
-        name,
-        '--add-host',
-        'host.docker.internal:host-gateway',
-        '-p',
-        `127.0.0.1:${tlsPort}:${tlsPort}`,
-        '-p',
-        '127.0.0.1::80',
-        '-e',
-        `TICKETING_DOMAIN=localhost:${tlsPort}`,
-        '-e',
-        `LOGIN_DOMAIN=https://127.0.0.1:${tlsPort}`,
-        '-v',
-        `${directory.replaceAll('\\', '/')}/Caddyfile:/etc/caddy/Caddyfile:ro`,
-        '-v',
-        `${dataVolume}:/data`,
-        '-v',
-        `${configVolume}:/config`,
-        'caddy:2',
-      );
-      const httpPort = Number((await docker('port', name, '80/tcp')).split(':').at(-1));
       const caFile = join(directory, 'root.crt');
       let copied = false;
       for (let attempt = 0; attempt < 50; attempt++) {
         try {
+          await docker(
+            'exec',
+            name,
+            'caddy',
+            'reload',
+            '--config',
+            '/etc/caddy/Caddyfile',
+            '--adapter',
+            'caddyfile',
+          );
           await docker('cp', `${name}:/data/caddy/pki/authorities/local/root.crt`, caFile);
           copied = true;
           break;
