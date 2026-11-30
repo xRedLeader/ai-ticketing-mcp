@@ -96,8 +96,22 @@ async function setup(t: TestContext, bindingReviews = true) {
   };
   const events: { event: string; code?: string }[] = [];
   let observerClockOffset = 0;
+  let terminalFailures = 0;
+  let observationWrites = 0;
   const dependencies = {
-    createRuntime,
+    createRuntime: (...args: Parameters<typeof createRuntime>) => {
+      const app = createRuntime(...args);
+      const observe = app.storage.observeReviewWatcher!.bind(app.storage);
+      app.storage.observeReviewWatcher = async (observation) => {
+        observationWrites++;
+        if (terminalFailures && observation.active === false && observation.operation_id) {
+          terminalFailures--;
+          throw new Error('One-shot terminal observation failure.');
+        }
+        await observe(observation);
+      };
+      return app;
+    },
     invokeCodex,
     now: () => Date.now() + observerClockOffset,
     report: (event: string, data: { code?: string }) => events.push({ event, ...data }),
@@ -115,6 +129,10 @@ async function setup(t: TestContext, bindingReviews = true) {
     events,
     readRoute,
     launches: () => launches,
+    failNextTerminal: () => {
+      terminalFailures++;
+    },
+    observationWrites: () => observationWrites,
     shiftClock: (milliseconds: number) => {
       observerClockOffset += milliseconds;
     },
@@ -126,6 +144,8 @@ async function setup(t: TestContext, bindingReviews = true) {
       decision = value;
     },
     run: () => main(['--config', configPath, '--once'], dependencies),
+    runContinuous: (wait: () => Promise<void>) =>
+      main(['--config', configPath], { ...dependencies, delay: wait }),
     host: async () => {
       const host = await createReviewHost(
         {
@@ -234,6 +254,137 @@ it('shared host completion and shutdown release the exact operation after a cloc
   assert.equal(finished.state, 'offline');
   assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
 });
+
+for (const launcher of ['standalone', 'shared'] as const) {
+  for (const first of ['ready', 'blocked'] as const) {
+    it(`${launcher} shutdown retains the admitted token when ${first} evidence is processed first`, async (t) => {
+      const s = await setup(t);
+      const originalTime = s.f.clock.now;
+      s.f.clock.now = new Date(originalTime.getTime() + (first === 'ready' ? -1_000 : 1_000));
+      const blocked = await s.f.ticket();
+      const claim = await s.f.claim(blocked.id);
+      const detail = await s.f.read(blocked.id);
+      await s.f.call(s.f.worker.id, 'ticket_submit', {
+        ticket_id: blocked.id,
+        claim_token: claim.claim.token,
+        expected_revision: detail.ticket.revision,
+        summary: 'External evidence needs manual review.',
+        evidence: detail.criteria.map((criterion: { id: string }) => ({
+          criterion_id: criterion.id,
+          result: 'pass',
+          summary: 'Awaiting local receipt.',
+          references: ['https://example.test/evidence'],
+        })),
+      });
+      s.f.clock.now = originalTime;
+      const pending = (await s.f.app.execute(s.f.worker.id, 'ticket_list', {
+        project_id: s.f.project.id,
+        status: 'in_review',
+      })) as any;
+      assert.equal(pending.tickets[0].id, first === 'ready' ? s.ticket.id : blocked.id);
+      let admitted: string | null = null;
+      s.onReview(async () => {
+        admitted = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.operation_id;
+        s.shiftClock(-1_000);
+      });
+      if (launcher === 'shared') {
+        await s.enroll();
+        const host = await s.host();
+        await host.runOnce();
+        await host.close();
+      } else await s.run();
+      const finished = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+      assert.ok(admitted);
+      assert.equal(finished.operation_id, admitted);
+      assert.equal(finished.active, false);
+      assert.equal(finished.state, 'offline');
+      assert.equal(s.launches(), 1);
+      assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
+      assert.equal((await s.f.read(blocked.id)).ticket.status, 'in_review');
+    });
+  }
+}
+
+it('a later host pass retires revoked operation metadata without disturbing disabled state', async (t) => {
+  const s = await setup(t);
+  await s.enroll();
+  const host = await s.host();
+  await host.runOnce();
+  await s.f.call(s.f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+  s.shiftClock(-1_000);
+  assert.deepEqual(await host.runOnce(), { projects: 0, issues: 0 });
+  const retired = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+  assert.equal(retired.active, false);
+  assert.equal(retired.state, 'disabled');
+  const writes = s.observationWrites();
+  await host.close();
+  assert.equal(s.observationWrites(), writes);
+  assert.deepEqual((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0], retired);
+});
+
+for (const launcher of ['standalone', 'shared'] as const) {
+  it(`${launcher} retries a failed exact terminal write before its next serial scan`, async (t) => {
+    const s = await setup(t);
+    const originalTime = s.f.clock.now;
+    s.f.clock.now = new Date(originalTime.getTime() - 1_000);
+    const second = await s.f.ticket();
+    const claimed = await s.f.claim(second.id);
+    const detail = await s.f.read(second.id);
+    await s.f.call(s.f.worker.id, 'ticket_submit', {
+      ticket_id: second.id,
+      claim_token: claimed.claim.token,
+      expected_revision: detail.ticket.revision,
+      summary: 'Independent receipt supplied.',
+      evidence: detail.criteria.map((criterion: { id: string }) => ({
+        criterion_id: criterion.id,
+        result: 'pass',
+        summary: 'Check passed.',
+        references: ['.review-evidence/receipt.txt'],
+      })),
+    });
+    s.f.clock.now = originalTime;
+    let firstOperation: string | null = null;
+    s.onReview(async () => {
+      if (s.launches() === 1) {
+        firstOperation = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.operation_id;
+        s.failNextTerminal();
+      }
+    });
+    const firstPass = async () => {
+      const active = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+      assert.equal(s.launches(), 1);
+      assert.equal(active.active, true);
+      assert.equal(active.operation_id, firstOperation);
+      assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
+      assert.equal((await s.f.read(second.id)).ticket.status, 'in_review');
+      s.shiftClock(6_000);
+    };
+    if (launcher === 'shared') {
+      await s.enroll();
+      const host = await s.host();
+      await host.runOnce();
+      await firstPass();
+      await host.runOnce();
+      await host.close();
+    } else {
+      const stop = new Error('Deterministic scanner boundary.');
+      let scans = 0;
+      await assert.rejects(
+        s.runContinuous(async () => {
+          if (++scans === 1) await firstPass();
+          else throw stop;
+        }),
+        (error) => error === stop,
+      );
+    }
+    const finished = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+    assert.equal(s.launches(), 2);
+    assert.equal(finished.active, false);
+    assert.equal(finished.state, 'offline');
+    assert.notEqual(finished.operation_id, firstOperation);
+    assert.equal((await s.f.read(second.id)).ticket.status, 'done');
+  });
+}
 
 it('human policy rejects a legacy standalone advisory launcher and automatic rejection', async (t) => {
   const s = await setup(t, false);

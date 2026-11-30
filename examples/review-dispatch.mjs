@@ -781,7 +781,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     output(event, data);
   };
   let state = config.enabled === false ? 'disabled' : 'healthy';
-  let lastOperationId;
+  let lastOperation;
   const observation = (active, operationId) => ({
     project_id: config.projectId,
     source: 'standalone',
@@ -827,10 +827,16 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     do {
       issue = null;
       try {
+        if (lastOperation?.pending) {
+          state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+          await observe(false, lastOperation.id);
+          lastOperation.pending = false;
+        }
         await scanReviews({
           ...config,
           app,
           db,
+          now,
           report,
           reportPending: ({ code }) => {
             issue ??= pendingIssue(code);
@@ -838,7 +844,8 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
           authorize,
           async review(request) {
             const operationId = randomUUID();
-            lastOperationId = operationId;
+            const operation = { id: operationId, pending: false };
+            let admitted = false;
             try {
               return await modelReview(
                 {
@@ -853,6 +860,8 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
                         message: 'Another observed review call is active.',
                         code: 'REVIEW_WATCHER_BUSY',
                       });
+                    admitted = true;
+                    lastOperation = operation;
                   },
                   reportEvidenceCoverage: (criteria) =>
                     report('review_evidence_coverage', { submission: request.submission.id, criteria }),
@@ -862,11 +871,15 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
                 dependencies.invokeCodex,
               );
             } finally {
-              try {
-                state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
-                await observe(false, operationId);
-              } catch {
-                report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+              if (admitted) {
+                operation.pending = true;
+                try {
+                  state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+                  await observe(false, operationId);
+                  operation.pending = false;
+                } catch {
+                  report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+                }
               }
             }
           },
@@ -880,14 +893,14 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
       }
       state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
       await observe(false);
-      if (!values.once) await delay(scanIntervalMs);
+      if (!values.once) await (dependencies.delay ?? delay)(scanIntervalMs);
     } while (!values.once);
   } finally {
     clearInterval(heartbeat);
     await pulse;
     state = config.enabled === false ? 'disabled' : 'offline';
     try {
-      await observe(false, lastOperationId);
+      await observe(false, lastOperation?.id);
     } catch {
       report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
     }

@@ -248,6 +248,35 @@ export async function createReviewHost(input, dependencies = {}) {
           if (page.length < 100) break;
           cursor = page.at(-1).project_id;
         }
+        const current = new Map(
+          states.map(({ enrollment }) => [enrollment.project_id, enrollment.generation]),
+        );
+        for (const [projectId, operation] of operations) {
+          const retired = current.get(projectId) !== operation.generation;
+          if (!retired && !operation.pending) continue;
+          try {
+            await catalog.storage.observeReviewWatcher?.(
+              observation(operation.enrollment, retired ? 'offline' : 'healthy', false, operation.id),
+            );
+            operation.pending = false;
+            if (retired) {
+              operations.delete(projectId);
+              if (observed.get(projectId)?.generation === operation.generation) observed.delete(projectId);
+            }
+          } catch {
+            report('watcher_observation_failed', { project: projectId, code: 'REVIEW_DISPATCH_ERROR' });
+          }
+        }
+        for (const [projectId, prior] of observed) {
+          if (current.get(projectId) === prior.generation) continue;
+          if (operations.has(projectId)) continue;
+          try {
+            await catalog.storage.observeReviewWatcher?.(observation(prior, 'offline', false));
+            observed.delete(projectId);
+          } catch {
+            report('watcher_observation_failed', { project: projectId, code: 'REVIEW_DISPATCH_ERROR' });
+          }
+        }
         await beat();
         heartbeat = setInterval(() => beat(), intervalMs);
         for (const state of states) {
@@ -307,7 +336,13 @@ export async function createReviewHost(input, dependencies = {}) {
               now,
               async review(request) {
                 const operationId = randomUUID();
-                operations.set(enrollment.project_id, { generation: enrollment.generation, id: operationId });
+                const operation = {
+                  generation: enrollment.generation,
+                  enrollment,
+                  id: operationId,
+                  pending: false,
+                };
+                let admitted = false;
                 try {
                   return await modelReview(
                     {
@@ -324,6 +359,8 @@ export async function createReviewHost(input, dependencies = {}) {
                             message: 'Another observed review call is active.',
                             code: 'REVIEW_WATCHER_BUSY',
                           });
+                        admitted = true;
+                        operations.set(enrollment.project_id, operation);
                       },
                     },
                     request,
@@ -331,21 +368,25 @@ export async function createReviewHost(input, dependencies = {}) {
                     dependencies.invokeCodex,
                   );
                 } finally {
-                  try {
-                    const current = await catalog.storage.reviewDispatch(enrollment.project_id);
-                    await catalog.storage.observeReviewWatcher?.(
-                      observation(
-                        enrollment,
-                        current?.generation === enrollment.generation ? 'healthy' : 'yielded',
-                        false,
-                        operationId,
-                      ),
-                    );
-                  } catch {
-                    report('watcher_observation_failed', {
-                      project: enrollment.project_id,
-                      code: 'REVIEW_DISPATCH_ERROR',
-                    });
+                  if (admitted) {
+                    operation.pending = true;
+                    try {
+                      const current = await catalog.storage.reviewDispatch(enrollment.project_id);
+                      await catalog.storage.observeReviewWatcher?.(
+                        observation(
+                          enrollment,
+                          current?.generation === enrollment.generation ? 'healthy' : 'yielded',
+                          false,
+                          operationId,
+                        ),
+                      );
+                      operation.pending = false;
+                    } catch {
+                      report('watcher_observation_failed', {
+                        project: enrollment.project_id,
+                        code: 'REVIEW_DISPATCH_ERROR',
+                      });
+                    }
                   }
                 }
               },
@@ -390,7 +431,9 @@ export async function createReviewHost(input, dependencies = {}) {
       if (active) throw new Error('Wait for the active scan before closing the review host.');
       if (!closed) {
         closed = true;
-        for (const enrollment of observed.values()) {
+        const closing = new Map(observed);
+        for (const [projectId, operation] of operations) closing.set(projectId, operation.enrollment);
+        for (const enrollment of closing.values()) {
           try {
             const operation = operations.get(enrollment.project_id);
             await catalog.storage.observeReviewWatcher?.(
