@@ -1,5 +1,6 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename, resolve } from 'node:path';
@@ -540,6 +541,81 @@ it('recognizes modern server discovery as discovery without exposing its instruc
       assert.equal(report.calls[0]!.method, 'server/discover');
       assert.ok(report.totals.discovery_results.reference_tokens > 0);
       assert.ok(!JSON.stringify(report).includes('PRIVATE_DISCOVERY_INSTRUCTIONS'));
+    },
+  );
+});
+
+it('exports exact recorded review metadata only when requested, without evidence or feedback', async () => {
+  const ticket = randomUUID(),
+    project = randomUUID(),
+    submission = randomUUID(),
+    review = randomUUID();
+  const state = {
+    id: ticket,
+    project_id: project,
+    revision: 10,
+    requirements_revision: 7,
+    approved_submission_id: null,
+  };
+  await recording(
+    [
+      message(
+        1,
+        'private-connection',
+        'incoming',
+        request(1, 'ticket_submit', { claim_token: 'PRIVATE_CLAIM' }),
+      ),
+      message(
+        2,
+        'private-connection',
+        'outgoing',
+        result(1, {
+          ticket: state,
+          submission: {
+            id: submission,
+            ticket_id: ticket,
+            project_id: project,
+            requirements_revision: 7,
+            created_at: '2030-01-01T00:00:00.000Z',
+            evidence: ['PRIVATE_EVIDENCE'],
+            summary: 'PRIVATE_SUMMARY',
+          },
+        }),
+      ),
+      sent(3, 2),
+      message(
+        4,
+        'private-connection',
+        'incoming',
+        request(2, 'ticket_review', { feedback: 'PRIVATE_FEEDBACK' }),
+      ),
+      message(
+        5,
+        'private-connection',
+        'outgoing',
+        result(2, {
+          ticket: { ...state, approved_submission_id: submission },
+          review: {
+            id: review,
+            submission_id: submission,
+            ticket_id: ticket,
+            project_id: project,
+            decision: 'approve',
+            created_at: '2030-01-01T00:00:01.000Z',
+            feedback: 'PRIVATE_FEEDBACK',
+          },
+        }),
+      ),
+      sent(6, 5),
+    ],
+    async (directory) => {
+      assert.equal((await analyzeProfile(directory)).review_outcomes, undefined);
+      const report = await analyzeProfile(directory, { reviewOutcomes: true });
+      assert.equal(report.review_outcomes!.length, 4);
+      const recorded = report.review_outcomes!.find((row) => row.kind === 'review');
+      assert.equal(recorded?.id, review);
+      assert.equal(recorded?.requirements_revision, 7);
+      assert.doesNotMatch(JSON.stringify(report), /PRIVATE_/);
     },
   );
 });
