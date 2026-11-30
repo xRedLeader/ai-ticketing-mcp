@@ -17,6 +17,44 @@ import {
   scanReviews,
 } from '../examples/review-dispatch.mjs';
 
+it('invalidates only unrecorded synthetic binding rejections on ledger upgrade', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'ticketing-review-migrate-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'ledger.sqlite');
+  let db = openLedger(path);
+  try {
+    db.exec('PRAGMA user_version=0');
+    const add = db.prepare(
+      'INSERT INTO review_dispatch(submission_id,state,binding_revision,decision) VALUES(?,?,?,?)',
+    );
+    const synthetic = JSON.stringify({
+      decision: 'request_changes',
+      feedback:
+        'Supply a readable evidence receipt for each listed criterion. No cited receipt was available for: c1.',
+    });
+    add.run('pending', 'decision', 4, synthetic);
+    add.run('recorded', 'finished', 4, synthetic);
+    add.run('advisory', 'decision', null, synthetic);
+    add.run(
+      'model',
+      'decision',
+      4,
+      JSON.stringify({ decision: 'request_changes', feedback: 'Wrong result.' }),
+    );
+    db.close();
+    db = openLedger(path);
+    assert.deepEqual(
+      db
+        .prepare('SELECT submission_id FROM review_dispatch ORDER BY submission_id')
+        .all()
+        .map((row) => row.submission_id),
+      ['advisory', 'model', 'recorded'],
+    );
+  } finally {
+    db.close();
+  }
+});
+
 it('leaves an enrolled project to its supervisor without launching the legacy reviewer', async () => {
   const db = openLedger(':memory:');
   let reads = 0;

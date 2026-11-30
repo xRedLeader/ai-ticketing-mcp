@@ -76,6 +76,12 @@ export function openLedger(path) {
       db.exec('ALTER TABLE review_dispatch ADD COLUMN enrollment_generation TEXT');
     if (!columns.some((column) => column.name === 'failure_code'))
       db.exec('ALTER TABLE review_dispatch ADD COLUMN failure_code TEXT');
+    if (db.prepare('PRAGMA user_version').get().user_version === 0) {
+      // Old binding preflights could save a synthetic rejection before recording it.
+      db.exec(`DELETE FROM review_dispatch WHERE state='decision' AND binding_revision IS NOT NULL
+        AND decision LIKE '{"decision":"request_changes","feedback":"Supply a readable evidence receipt for each listed criterion. No cited receipt was available for: %';
+        PRAGMA user_version=1;`);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
@@ -516,14 +522,15 @@ export async function modelReview(config, { detail, submission }, request = fetc
   if (config.reviewEvidencePreflight !== undefined && typeof config.reviewEvidencePreflight !== 'boolean')
     throw new Error('reviewEvidencePreflight must be a boolean.');
   const { attachments, receipts } = await readEvidence(config, submission);
+  let missingEvidence;
   if (config.reviewEvidencePreflight !== false) {
-    const decision = preflightEvidence(
+    missingEvidence = preflightEvidence(
       detail.criteria,
       submission.evidence,
       receipts,
       config.reportEvidenceCoverage,
     );
-    if (decision) return decision;
+    if (missingEvidence && !config.bindingReviews) return missingEvidence;
   }
   const input = buildReviewInput({ detail, submission, attachments }, config.reviewPacketFormat);
   if (Buffer.byteLength(input) > 512 * 1024) throw new Error('Review packet requires manual review.');
@@ -536,13 +543,19 @@ export async function modelReview(config, { detail, submission }, request = fetc
       : '');
   if (config.bindingReviews === true) {
     if (transport !== 'codex-cli') throw new Error('Binding reviews require codex-cli.');
-    return codexReview(
+    const verdict = await codexReview(
       config,
       instructions +
+        (missingEvidence ? ' Evidence preflight: ' + missingEvidence.feedback : '') +
         ` You are the assigned independent verifier for ${detail.ticket.key}, revision ${detail.ticket.revision}, submission ${submission.id}. Submit exactly one binding MCP call as your final structured response: {"name":"ticket_review","arguments":{"decision":"approve" or "request_changes","feedback":"your concise evidence-based findings"}}. Your client executes this call for the assigned submission after the turn completes.`,
       input,
       invokeCodex,
     );
+    if (missingEvidence && verdict.decision === 'approve')
+      throw Object.assign(new Error('The reviewer approved criteria with confirmed missing evidence.'), {
+        code: 'REVIEW_EVIDENCE_INCOMPLETE',
+      });
+    return verdict;
   }
   if (transport === 'codex-cli') return codexReview(config, instructions, input, invokeCodex);
   await config.beforeReviewSend?.();

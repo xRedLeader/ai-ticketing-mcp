@@ -74,11 +74,11 @@ async function setup(t: TestContext) {
     targets: { local: { workspaceRoot, reviewerId: f.other.id } },
   };
   let launches = 0;
-  let onReview = async (_input: string) => {};
+  let onReview: (input: string) => Promise<void | { decision: string; feedback: string }> = async () => {};
   const invokeCodex = async (_binary: string, args: string[], _cwd: string, input?: string) => {
     if (args.includes('login')) return { stdout: 'Logged in using ChatGPT\n', stderr: '' };
     launches++;
-    await onReview(input!);
+    const verdict = await onReview(input!);
     return {
       stdout: [
         { type: 'turn.started' },
@@ -88,7 +88,7 @@ async function setup(t: TestContext) {
             type: 'agent_message',
             text: JSON.stringify({
               name: 'ticket_review',
-              arguments: {
+              arguments: verdict ?? {
                 decision: 'approve',
                 feedback: 'The receipt independently supports the criterion.',
               },
@@ -155,6 +155,34 @@ it('discovers existing and future enrollments with one config and deduplicates a
   const health = await s.adapters.storage.reviewDispatch!(future.project.id);
   assert.ok(health!.heartbeat_at);
   assert.equal(health!.issue, null);
+});
+
+it('attributes a missing-evidence rejection to the verifier and fences an unsupported approval', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const first = await s.submit(s.f, ['.review-evidence/absent.txt']);
+  const host = await s.host();
+  const feedback = 'I verified the cited receipt is missing.';
+  s.onReview(async (input) => {
+    assert.match(input, /Evidence preflight: Supply a readable evidence receipt/);
+    return { decision: 'request_changes', feedback };
+  });
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 0 });
+  assert.equal(s.launches(), 1);
+  const reviews = await s.adapters.storage.find('reviews', { where: { submission_id: first.submission.id } });
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0]?.feedback, feedback);
+  assert.equal((await s.f.read(first.ticket.id)).ticket.status, 'ready');
+
+  const next = await s.submit(s.f, ['.review-evidence/absent.txt']);
+  s.onReview(async () => ({ decision: 'approve', feedback: 'Unsupported approval.' }));
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 1 });
+  assert.equal(s.launches(), 2);
+  assert.equal((await s.f.read(next.ticket.id)).ticket.status, 'in_review');
+  assert.deepEqual(
+    await s.adapters.storage.find('reviews', { where: { submission_id: next.submission.id } }),
+    [],
+  );
 });
 
 it('isolates unauthorized targets and preserves a blocked ticket issue beside a successful review', async (t) => {
