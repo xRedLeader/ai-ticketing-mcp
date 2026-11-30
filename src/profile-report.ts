@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { countReferenceTokens } from './tokens.js';
 import { schemas, readOperations } from './schemas.js';
+import { reviewOutcomeMetadata, type ReviewOutcome } from './review-outcomes.js';
 
 export interface ProfileMeasure {
   bytes: number;
@@ -69,6 +70,7 @@ export interface ProfileOperationReport {
   response_snapshot_elapsed_ms: { samples: number; total: number; min: number | null; max: number | null };
 }
 export interface ProfileReport {
+  review_outcomes?: ReviewOutcome[];
   v: 1;
   complete: boolean;
   capture_complete: boolean;
@@ -253,7 +255,10 @@ function validEvent(value: any): value is Event {
 }
 
 /** Reads only the selected recording directory. Output contains no captured content or identifiers. */
-export async function analyzeProfile(directory: string): Promise<ProfileReport> {
+export async function analyzeProfile(
+  directory: string,
+  options: { reviewOutcomes?: boolean } = {},
+): Promise<ProfileReport> {
   const metadataBytes = await readFile(join(directory, 'run.json'));
   if (!isUtf8(metadataBytes)) throw new Error('Profile run metadata is invalid.');
   let metadata: any;
@@ -773,6 +778,25 @@ export async function analyzeProfile(directory: string): Promise<ProfileReport> 
     reasons.add('canonical_text_mismatch');
   return {
     v: 1,
+    ...(options.reviewOutcomes
+      ? {
+          review_outcomes: calls.flatMap((call) => {
+            if (
+              call.status !== 'matched' ||
+              call.protocol_error ||
+              call.tool_error ||
+              call.response_sequence === null
+            )
+              return [];
+            const response = bySequence.get(call.response_sequence)?.[0];
+            const envelope = response?.parsed?.result?.structuredContent;
+            return envelope?.ok === true &&
+              ['ticket_submit', 'ticket_review', 'ticket_get'].includes(call.operation ?? '')
+              ? reviewOutcomeMetadata(envelope.data, response!.event.at_ms)
+              : [];
+          }),
+        }
+      : {}),
     complete: reasons.size === 0,
     capture_complete: captureComplete,
     incomplete_reasons: [...reasons].sort(),

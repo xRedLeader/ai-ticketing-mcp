@@ -4,7 +4,8 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { checkCodex } from './codex-review.mjs';
+import { randomUUID } from 'node:crypto';
+import { checkCodex, ReviewLaunchError } from './codex-review.mjs';
 import { modelReview, openLedger, scanReviews } from './review-dispatch.mjs';
 
 const releaseRuntime = fileURLToPath(new URL('../dist/runtime.js', import.meta.url));
@@ -30,6 +31,7 @@ const issues = new Set([
   'REVIEW_FAILED',
   'RECORD_FAILED',
   'PROVIDER_UNAVAILABLE',
+  'REVIEW_WATCHER_BUSY',
 ]);
 const issueCode = (error) => (issues.has(error?.code) ? error.code : 'REVIEW_DISPATCH_ERROR');
 const reviewIssue = (code) =>
@@ -46,7 +48,6 @@ async function hostConfig(input, dependencies) {
     storageAdapter: 'postgres',
     ...input,
     reviewTransport: 'codex-cli',
-    bindingReviews: true,
   };
   if (!['sqlite', 'postgres'].includes(config.storageAdapter))
     throw new Error('storageAdapter must be sqlite or postgres.');
@@ -115,7 +116,18 @@ async function authorizedTarget(storage, config, enrollment) {
   if (!target) throw problem('TARGET_NOT_AUTHORIZED');
   if (enrollment.reviewer_id !== target.reviewerId) throw problem('REVIEWER_MISMATCH');
   const project = await storage.get('projects', enrollment.project_id);
-  if (!project || project.policy !== 'independent') throw problem('PROJECT_NOT_INDEPENDENT');
+  if (
+    !project ||
+    project.policy === 'self' ||
+    (enrollment.authority === 'binding' && project.policy !== 'independent')
+  )
+    throw problem('PROJECT_NOT_INDEPENDENT');
+  if (
+    !['advisory', 'binding'].includes(enrollment.authority) ||
+    enrollment.provider !== 'openai' ||
+    enrollment.evidence_scope !== 'submission_and_project_evidence'
+  )
+    throw problem('TARGET_NOT_AUTHORIZED');
   if (!/^[A-Z][A-Z0-9]{1,11}$/.test(project.key)) throw problem('TARGET_NOT_AUTHORIZED');
   if (project.reviewer_actor_id !== target.reviewerId) throw problem('REVIEWER_MISMATCH');
   const [actor, members] = await Promise.all([
@@ -178,6 +190,21 @@ export async function createReviewHost(input, dependencies = {}) {
     throw error;
   }
   const now = dependencies.now ?? Date.now;
+  const instanceId = randomUUID();
+  const observed = new Map();
+  const operations = new Map();
+  const observation = (enrollment, state = 'healthy', active, operationId) => ({
+    project_id: enrollment.project_id,
+    source: 'shared',
+    instance_id: instanceId,
+    reviewer_id: enrollment.reviewer_id,
+    authority: enrollment.authority,
+    generation: enrollment.generation,
+    state,
+    active,
+    operation_id: operationId,
+    observed_at: new Date(now()).toISOString(),
+  });
   const report =
     dependencies.report ??
     ((event, data) => console.log(JSON.stringify({ time: new Date(now()).toISOString(), event, ...data })));
@@ -201,6 +228,8 @@ export async function createReviewHost(input, dependencies = {}) {
                   new Date(now()).toISOString(),
                   state.issue,
                 );
+                await catalog.storage.observeReviewWatcher?.(observation(state.enrollment));
+                observed.set(state.enrollment.project_id, state.enrollment);
               } catch {
                 report('heartbeat_failed', {
                   project: state.enrollment.project_id,
@@ -219,6 +248,35 @@ export async function createReviewHost(input, dependencies = {}) {
           if (page.length < 100) break;
           cursor = page.at(-1).project_id;
         }
+        const current = new Map(
+          states.map(({ enrollment }) => [enrollment.project_id, enrollment.generation]),
+        );
+        for (const [projectId, operation] of operations) {
+          const retired = current.get(projectId) !== operation.generation;
+          if (!retired && !operation.pending) continue;
+          try {
+            await catalog.storage.observeReviewWatcher?.(
+              observation(operation.enrollment, retired ? 'offline' : 'healthy', false, operation.id),
+            );
+            operation.pending = false;
+            if (retired) {
+              operations.delete(projectId);
+              if (observed.get(projectId)?.generation === operation.generation) observed.delete(projectId);
+            }
+          } catch {
+            report('watcher_observation_failed', { project: projectId, code: 'REVIEW_DISPATCH_ERROR' });
+          }
+        }
+        for (const [projectId, prior] of observed) {
+          if (current.get(projectId) === prior.generation) continue;
+          if (operations.has(projectId)) continue;
+          try {
+            await catalog.storage.observeReviewWatcher?.(observation(prior, 'offline', false));
+            observed.delete(projectId);
+          } catch {
+            report('watcher_observation_failed', { project: projectId, code: 'REVIEW_DISPATCH_ERROR' });
+          }
+        }
         await beat();
         heartbeat = setInterval(() => beat(), intervalMs);
         for (const state of states) {
@@ -227,7 +285,19 @@ export async function createReviewHost(input, dependencies = {}) {
           let observedIssue = null;
           try {
             const paths = await authorizedTarget(catalog.storage, config, enrollment);
-            const authorize = () => authorizedTarget(catalog.storage, config, enrollment);
+            const authorize = async () => {
+              const paths = await authorizedTarget(catalog.storage, config, enrollment);
+              const watchers = (await catalog.storage.reviewWatchers?.(enrollment.project_id)) ?? [];
+              if (
+                watchers.some(
+                  (row) =>
+                    (row.active && row.instance_id !== instanceId) ||
+                    (row.conflict_at && Date.parse(row.conflict_at) > now() - 60_000),
+                )
+              )
+                throw problem('REVIEW_WATCHER_BUSY');
+              return paths;
+            };
             app = createRuntime({
               ...environment,
               BINDING_REVIEW_PROJECT_ID: enrollment.project_id,
@@ -236,7 +306,7 @@ export async function createReviewHost(input, dependencies = {}) {
             const reviewConfig = {
               ...config,
               ...paths,
-              beforeReviewSend: authorize,
+              bindingReviews: enrollment.authority === 'binding',
             };
             await scanReviews({
               app,
@@ -244,13 +314,82 @@ export async function createReviewHost(input, dependencies = {}) {
               projectId: enrollment.project_id,
               reviewerId: enrollment.reviewer_id,
               enrollmentGeneration: enrollment.generation,
-              bindingReviews: true,
+              bindingReviews: enrollment.authority === 'binding',
+              async eligibleSubmission(submission) {
+                if (!enrollment.after_event_seq) return true;
+                const [event] = await catalog.storage.find('events', {
+                  where: {
+                    project_id: enrollment.project_id,
+                    entity_id: submission.ticket_id,
+                    type: 'ticket.submitted',
+                    seq: { gt: enrollment.after_event_seq },
+                  },
+                  order: [{ field: 'seq', direction: 'desc' }],
+                  limit: 1,
+                });
+                return event?.data.submission_id === submission.id;
+              },
               authorize,
               reportPending: ({ code }) => {
                 observedIssue ??= reviewIssue(code);
               },
               now,
-              review: (request) => modelReview(reviewConfig, request, undefined, dependencies.invokeCodex),
+              async review(request) {
+                const operationId = randomUUID();
+                const operation = {
+                  generation: enrollment.generation,
+                  enrollment,
+                  id: operationId,
+                  pending: false,
+                };
+                let admitted = false;
+                try {
+                  return await modelReview(
+                    {
+                      ...reviewConfig,
+                      async beforeReviewSend() {
+                        await authorize();
+                        if (
+                          !(await app.beginReviewProvider(
+                            enrollment.reviewer_id,
+                            observation(enrollment, 'healthy', undefined, operationId),
+                          ))
+                        )
+                          throw new ReviewLaunchError({
+                            message: 'Another observed review call is active.',
+                            code: 'REVIEW_WATCHER_BUSY',
+                          });
+                        admitted = true;
+                        operations.set(enrollment.project_id, operation);
+                      },
+                    },
+                    request,
+                    undefined,
+                    dependencies.invokeCodex,
+                  );
+                } finally {
+                  if (admitted) {
+                    operation.pending = true;
+                    try {
+                      const current = await catalog.storage.reviewDispatch(enrollment.project_id);
+                      await catalog.storage.observeReviewWatcher?.(
+                        observation(
+                          enrollment,
+                          current?.generation === enrollment.generation ? 'healthy' : 'yielded',
+                          false,
+                          operationId,
+                        ),
+                      );
+                      operation.pending = false;
+                    } catch {
+                      report('watcher_observation_failed', {
+                        project: enrollment.project_id,
+                        code: 'REVIEW_DISPATCH_ERROR',
+                      });
+                    }
+                  }
+                }
+              },
               report(event, data) {
                 const code =
                   event === 'review_failed'
@@ -292,6 +431,26 @@ export async function createReviewHost(input, dependencies = {}) {
       if (active) throw new Error('Wait for the active scan before closing the review host.');
       if (!closed) {
         closed = true;
+        const closing = new Map(observed);
+        for (const [projectId, operation] of operations) closing.set(projectId, operation.enrollment);
+        for (const enrollment of closing.values()) {
+          try {
+            const operation = operations.get(enrollment.project_id);
+            await catalog.storage.observeReviewWatcher?.(
+              observation(
+                enrollment,
+                'offline',
+                false,
+                operation?.generation === enrollment.generation ? operation.id : undefined,
+              ),
+            );
+          } catch {
+            report('watcher_observation_failed', {
+              project: enrollment.project_id,
+              code: 'REVIEW_DISPATCH_ERROR',
+            });
+          }
+        }
         db.close();
         await closeApp(catalog);
       }
@@ -311,7 +470,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
   if (values.check) {
     const host = await createReviewHost(config, dependencies);
     await host.close();
-    console.log(JSON.stringify({ ready: true, transport: 'codex-cli', bindingReviews: true }));
+    console.log(JSON.stringify({ ready: true, transport: 'codex-cli', authority: 'per_project_consent' }));
     return;
   }
   const host = await createReviewHost(config, dependencies);

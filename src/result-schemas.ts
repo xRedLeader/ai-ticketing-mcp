@@ -264,12 +264,27 @@ const projectSummary = project.omit({
   event_seq: true,
   created_at: true,
 });
+export const historicalReviewDispatchSchema = z
+  .object({
+    mode: z.literal('automatic'),
+    target: z.string(),
+    heartbeat_at: timestamp.nullable(),
+    issue: z.string().nullable(),
+    stale: z.boolean(),
+  })
+  .strict();
 const reviewDispatch = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('manual') }).strict(),
   z
     .object({
       mode: z.literal('automatic'),
       target: z.string(),
+      authority: z.enum(['advisory', 'binding']),
+      trigger: z.literal('submission'),
+      provider: z.literal('openai'),
+      evidence_scope: z.literal('submission_and_project_evidence'),
+      backlog: z.enum(['future_only', 'include_pending']),
+      after_event_seq: z.number().int().nonnegative(),
       heartbeat_at: timestamp.nullable(),
       issue: z.string().nullable(),
       stale: z.boolean(),
@@ -799,10 +814,44 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
     project,
     members: z.array(member.extend({ name: z.string(), kind: z.enum(['human', 'agent']) })),
     review_dispatch: reviewDispatch,
+    review_route: z
+      .object({
+        source: z.enum(['shared', 'standalone', 'unknown', 'conflicting']),
+        authority: z.enum(['binding', 'advisory', 'none', 'unknown']),
+        health: z.enum([
+          'unknown',
+          'enrolled',
+          'healthy',
+          'stale',
+          'offline',
+          'disabled',
+          'conflicting',
+          'blocked',
+        ]),
+        observed_at: timestamp.nullable(),
+        request_changes: z.literal('binding').optional(),
+        reason: z.string().optional(),
+      })
+      .strict(),
   }),
   project_create: projectReceipt,
   project_update: projectReceipt,
   project_dispatcher_register: z.object({ project_id: id, review_dispatch: reviewDispatch }),
+  project_dispatcher_preview: z.object({
+    project_id: id.nullable(),
+    reviewer_actor_id: id,
+    policy: z.enum(['independent', 'human']),
+    target: z.string(),
+    authority: z.enum(['advisory', 'binding']),
+    trigger: z.literal('submission'),
+    provider: z.literal('openai'),
+    evidence_scope: z.literal('submission_and_project_evidence'),
+    backlog: z.enum(['future_only', 'include_pending']),
+    pending_count: z.number().int().nonnegative(),
+    affected_pending_count: z.number().int().nonnegative(),
+    preview_token: z.string(),
+    evidence_notice: z.string(),
+  }),
   member_set: member.extend({ role: z.enum(['reader', 'contributor', 'verifier', 'admin', 'none']) }),
   tickets_create: z.object({ tickets: z.array(ticketReceipt) }),
   ticket_list: z.object({ tickets: z.array(ticketSummary) }),

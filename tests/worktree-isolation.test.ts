@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -224,17 +225,18 @@ it('rejects junction/path swaps and leaves paths outside the workspace untouched
     assert.throws(() => useWorktree(identity, () => assert.fail('must reject escape')), /Symlink\/junction/);
     assert.throws(() => cleanupWorktree(identity), /Symlink\/junction/);
     assert.equal(readFileSync(join(outside, 'keep.txt'), 'utf8'), 'outside work\n');
-    rmSync(record.worktreePath);
+    unlinkSync(record.worktreePath);
     renameSync(moved, record.worktreePath);
     const alias = join(directory, 'alias');
     symlinkSync(identity.workspaceRoot, alias, process.platform === 'win32' ? 'junction' : 'dir');
     assert.throws(() => createWorktree({ ...identity, workspaceRoot: alias }), /Symlink\/junction/);
-    rmSync(alias);
+    unlinkSync(alias);
     const records = join(identity.workspaceRoot, 'records');
     renameSync(records, `${records}-retained`);
     symlinkSync(outside, records, process.platform === 'win32' ? 'junction' : 'dir');
     assert.throws(() => cleanupWorktree(identity), /Symlink\/junction/);
-    rmSync(records);
+    unlinkSync(records);
+    assert.equal(readFileSync(join(outside, 'keep.txt'), 'utf8'), 'outside work\n');
   } finally {
     dispose();
   }
@@ -289,7 +291,8 @@ it('never follows a junction replacing a tracked directory during cleanup', () =
     symlinkSync(outside, tracked, process.platform === 'win32' ? 'junction' : 'dir');
     assert.throws(() => cleanupWorktree(identity), /Symlink\/junction|modified, untracked, or ignored/);
     assert.equal(readFileSync(join(outside, 'same.txt'), 'utf8'), 'tracked directory file\n');
-    rmSync(tracked);
+    unlinkSync(tracked);
+    assert.equal(readFileSync(join(outside, 'same.txt'), 'utf8'), 'tracked directory file\n');
   } finally {
     dispose();
   }

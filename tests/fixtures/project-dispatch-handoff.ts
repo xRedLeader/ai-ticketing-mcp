@@ -12,6 +12,7 @@ import { createApplication } from '../../src/application.js';
 import { createMcpServer } from '../../src/mcp.js';
 import { createRuntime } from '../../src/runtime.js';
 import { fixture, type ContractAdapters } from '../../src/testing/contracts.js';
+import { explicitReviewRoute } from './review-route.js';
 
 export async function verifyProjectDispatchHandoff(
   t: TestContext,
@@ -50,13 +51,16 @@ export async function verifyProjectDispatchHandoff(
     call(name, { ...args, idempotency_key: randomUUID() });
   const catalog = await client.listTools();
   assert.ok(catalog.tools.some((tool) => tool.name === 'project_dispatcher_register'));
-  const { id: project_id } = await mutation('project_create', {
-    key: 'PILOT',
-    name: 'Review pilot',
-    reviewer_actor_id: f.other.id,
-    review_dispatch: 'automatic',
-    dispatch_target: 'astra',
-  });
+  const { id: project_id } = await mutation(
+    'project_create',
+    await explicitReviewRoute(call, {
+      key: 'PILOT',
+      name: 'Review pilot',
+      reviewer_actor_id: f.other.id,
+      review_dispatch: 'automatic',
+      dispatch_target: 'astra',
+    }),
+  );
   const enrolled = await call('project_get', { project_id });
   assert.equal(enrolled.review_dispatch.mode, 'automatic');
   assert.equal(enrolled.review_dispatch.heartbeat_at, null);

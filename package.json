@@ -27,6 +27,7 @@
     "examples/review-decision.schema.json",
     "examples/codex-review.mjs",
     "examples/scoped-review-tool.mjs",
+    "examples/review-observations.mjs",
     "README.md",
     "LICENSE",
     "NOTICE"
@@ -47,6 +48,7 @@
     "benchmark:review:chunks": "node scripts/review-chunk-benchmark.mjs",
     "benchmark:review:lifecycle": "tsx scripts/review-lifecycle.mjs",
     "benchmark:review:live": "node scripts/review-benchmark-live.mjs",
+    "review:scorecard": "tsx scripts/review-scorecard.ts",
     "benchmark:claims": "tsx scripts/claim-benchmark.ts",
     "profile:report": "tsx src/cli.ts profile-report",
     "walkthrough": "tsx scripts/walkthrough.ts",

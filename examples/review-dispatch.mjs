@@ -10,6 +10,7 @@ import { checkCodex, codexReview, ReviewLaunchError } from './codex-review.mjs';
 import { callScopedReview } from './scoped-review-tool.mjs';
 import schema from './review-decision.schema.json' with { type: 'json' };
 import { buildReviewInput } from './review-packet.mjs';
+import { initializeObservations, recordObservation, reportedUsage } from './review-observations.mjs';
 
 export { buildReviewInput } from './review-packet.mjs';
 export { ReviewLaunchError };
@@ -32,6 +33,7 @@ const transientLaunchCodes = new Set([
   'ENFILE',
   'ETXTBSY',
   'RATE_LIMITED',
+  'REVIEW_WATCHER_BUSY',
 ]);
 
 function reviewTransport(config) {
@@ -88,11 +90,13 @@ export function openLedger(path) {
     db.close();
     throw error;
   }
+  initializeObservations(db);
   return db;
 }
 
-function reviewerRoute(project, member, reviewerId) {
-  if (project?.policy !== 'independent') return 'Independent review must be enabled for this project.';
+function reviewerRoute(project, member, reviewerId, bindingReviews = true) {
+  if (project?.policy !== 'independent' && !(project?.policy === 'human' && !bindingReviews))
+    return 'Independent review or human sign-off with advisory automation must be enabled.';
   if (project.reviewer_actor_id !== reviewerId) return 'Select the configured reviewer with project_update.';
   if (member?.kind !== 'agent' || !['verifier', 'admin'].includes(member.role))
     return 'Select a registered agent with verifier or admin membership.';
@@ -123,6 +127,7 @@ export async function scanReviews({
   review,
   bindingReviews = false,
   enrollmentGeneration = null,
+  eligibleSubmission = async () => true,
   authorize = async () => {},
   reportPending = () => {},
   report = () => {},
@@ -138,6 +143,7 @@ export async function scanReviews({
       project,
       members.find((member) => member.actor_id === reviewerId),
       reviewerId,
+      bindingReviews,
     );
   };
   if (!(await stillAssigned())) return;
@@ -152,7 +158,7 @@ export async function scanReviews({
   const retryable = `((state='started' AND coalesce(lease_expires_at_ms, 0)<=:now)
     OR (state='failed' AND decision IS NULL AND retry_at_ms<=:now))`;
   const lookup =
-    db.prepare(`SELECT state, decision, attempts, reviewer_id, binding_revision, enrollment_generation, failure_code, ${retryable} AS retryable
+    db.prepare(`SELECT state, decision, attempts, attempt_id, reviewer_id, binding_revision, enrollment_generation, failure_code, ${retryable} AS retryable
     FROM review_dispatch WHERE submission_id=:id`);
   const replace = `((enrollment_generation IS NOT :generation)
     OR (reviewer_id IS NOT NULL AND reviewer_id<>:reviewer)
@@ -175,7 +181,8 @@ export async function scanReviews({
     AND lease_expires_at_ms>:now`;
   const renew = db.prepare(`UPDATE review_dispatch SET lease_expires_at_ms=:expires WHERE ${ownsAttempt}`);
   const settle = db.prepare(`UPDATE review_dispatch SET state=:state, decision=:decision,
-    retry_at_ms=:retryAt, lease_expires_at_ms=NULL, failure_code=:failureCode WHERE ${ownsAttempt}`);
+    retry_at_ms=:retryAt, lease_expires_at_ms=NULL, failure_code=:failureCode,
+    attempts=attempts-:unspentAttempt WHERE ${ownsAttempt}`);
   const finish = db.prepare(
     `UPDATE review_dispatch SET state='finished', decision=:advice
       WHERE submission_id=:id AND reviewer_id=:reviewer AND state='decision' AND decision=:decision
@@ -192,6 +199,7 @@ export async function scanReviews({
       reportPending({ ticket: item.key, code: 'REVIEW_EVIDENCE_INCOMPLETE' });
       continue;
     }
+    if (!(await eligibleSubmission(submission))) continue;
     if (
       submission.evidence.some(({ references }) =>
         references.some((reference) => reference.startsWith('execution:')),
@@ -201,6 +209,28 @@ export async function scanReviews({
       continue;
     }
     const id = submission.id;
+    const observe = (type, fields = {}, key = type) => {
+      try {
+        recordObservation(
+          db,
+          {
+            id: `${id}:${submission.requirements_revision}:${key}`,
+            type,
+            submission_id: id,
+            requirements_revision: submission.requirements_revision,
+            at_ms: now(),
+            binding: bindingReviews,
+            generation: enrollmentGeneration,
+            reviewer_id: reviewerId,
+            binding_revision: revision,
+            ...fields,
+          },
+          { once: true },
+        );
+      } catch {
+        report('review_metrics_unavailable', { submission: id });
+      }
+    };
     const revision = bindingReviews ? item.revision : null;
     if (bindingReviews && !Number.isSafeInteger(revision))
       throw new Error('Missing ticket revision for binding review.');
@@ -212,6 +242,12 @@ export async function scanReviews({
       (saved.reviewer_id === reviewerId || (saved.reviewer_id === null && saved.state !== 'decision'))
         ? saved
         : undefined;
+    if (previous?.state === 'started' && previous.retryable && previous.attempt_id)
+      observe(
+        'attempt_interrupted',
+        { attempt_id: previous.attempt_id, interruption_basis: 'lease_expired' },
+        `${previous.attempt_id}:interrupted`,
+      );
     if (previous && previous.state !== 'decision' && !previous.retryable) {
       if (previous.state === 'failed')
         reportPending({ ticket: item.key, code: previous.failure_code ?? 'REVIEW_MANUAL_REQUIRED' });
@@ -236,6 +272,7 @@ export async function scanReviews({
     if (ticket.status !== 'in_review' || ticket.requirements_revision !== submission.requirements_revision)
       continue;
     if (!(await stillAssigned())) return;
+    observe('eligible', { binding: bindingReviews });
 
     let decision;
     let encoded;
@@ -258,6 +295,16 @@ export async function scanReviews({
       });
       if (!acquired) continue;
       const attempt = acquired.attempts;
+      observe(
+        'attempt_started',
+        { attempt_id: attemptId, attempt_number: attempt, binding: bindingReviews },
+        `${attemptId}:started`,
+      );
+      let providerStarted = false;
+      const observeProvider = (type, fields = {}) => {
+        if (type === 'provider_started') providerStarted = true;
+        observe(type, { ...fields, attempt_id: attemptId }, `${attemptId}:${type}`);
+      };
       report('started', { ticket: ticket.key, submission: submission.id, attempt });
       const heartbeat = setInterval(() => {
         const time = now();
@@ -275,7 +322,7 @@ export async function scanReviews({
       try {
         if (!(await stillAssigned()))
           throw Object.assign(new Error('Review authority changed.'), { code: 'REVIEW_DISPATCH_REVOKED' });
-        decision = await review({ detail, submission });
+        decision = await review({ detail, submission, observe: observeProvider });
         if (
           !['approve', 'request_changes'].includes(decision?.decision) ||
           typeof decision.feedback !== 'string' ||
@@ -284,8 +331,23 @@ export async function scanReviews({
         )
           throw new Error('Invalid review decision');
       } catch (error) {
-        const retryAt =
-          error instanceof ReviewLaunchError && transientLaunchCodes.has(error.code) && attempt < maxAttempts
+        observe(
+          'attempt_failed',
+          {
+            attempt_id: attemptId,
+            code:
+              typeof error?.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(error.code)
+                ? error.code
+                : 'REVIEW_ERROR',
+          },
+          `${attemptId}:failed`,
+        );
+        const admissionBusy = !providerStarted && error?.code === 'REVIEW_WATCHER_BUSY';
+        const retryAt = admissionBusy
+          ? now() + scanIntervalMs
+          : error instanceof ReviewLaunchError &&
+              transientLaunchCodes.has(error.code) &&
+              attempt < maxAttempts
             ? now() + scanIntervalMs * attempt
             : null;
         if (
@@ -297,6 +359,7 @@ export async function scanReviews({
             decision: null,
             retryAt,
             failureCode: error?.code ?? 'REVIEW_ERROR',
+            unspentAttempt: admissionBusy ? 1 : 0,
           }).changes
         )
           continue;
@@ -313,6 +376,11 @@ export async function scanReviews({
         clearInterval(heartbeat);
       }
       encoded = JSON.stringify(decision);
+      observe(
+        'recommended',
+        { attempt_id: attemptId, decision: decision.decision, binding: bindingReviews },
+        `${attemptId}:recommended`,
+      );
       if (
         !settle.run({
           id,
@@ -322,6 +390,7 @@ export async function scanReviews({
           decision: encoded,
           retryAt: null,
           failureCode: null,
+          unspentAttempt: 0,
         }).changes
       ) {
         report('lease_lost', { ticket: ticket.key, submission: id, attempt });
@@ -350,7 +419,7 @@ export async function scanReviews({
         revision,
         generation: enrollmentGeneration,
       });
-    if (decision.decision === 'approve' && !bindingReviews) {
+    if (!bindingReviews && (enrollmentGeneration !== null || decision.decision === 'approve')) {
       if (finishDecision(encoded).changes)
         report('approval_required', { ticket: ticket.key, submission: id });
       continue;
@@ -362,14 +431,20 @@ export async function scanReviews({
         submission_id: submission.id,
         idempotency_key: `automatic-review:${submission.id}:${current.revision}`,
       };
-      if (bindingReviews) await callScopedReview(execute, scope, decision);
-      else
-        await execute('ticket_review', {
-          ...scope,
-          decision: decision.decision,
-          feedback: decision.feedback,
-          automatic: true,
-        });
+      const result = bindingReviews
+        ? await callScopedReview(execute, scope, decision)
+        : await execute('ticket_review', {
+            ...scope,
+            decision: decision.decision,
+            feedback: decision.feedback,
+            automatic: true,
+          });
+      if (result?.review?.id)
+        observe(
+          'recorded',
+          { review_id: result.review.id, decision: decision.decision, binding: bindingReviews },
+          `review:${result.review.id}`,
+        );
       finishDecision(null);
       report('recorded', { ticket: ticket.key, submission: submission.id, decision: decision.decision });
     } catch (error) {
@@ -517,7 +592,13 @@ function preflightEvidence(criteria, evidence, receipts, reportCoverage) {
   }
 }
 
-export async function modelReview(config, { detail, submission }, request = fetch, invokeCodex) {
+export async function modelReview(
+  config,
+  { detail, submission, observe = () => {} },
+  request = fetch,
+  invokeCodex,
+) {
+  config = { ...config, observeReview: observe };
   const transport = reviewTransport(config);
   if (config.reviewEvidencePreflight !== undefined && typeof config.reviewEvidencePreflight !== 'boolean')
     throw new Error('reviewEvidencePreflight must be a boolean.');
@@ -559,6 +640,7 @@ export async function modelReview(config, { detail, submission }, request = fetc
   }
   if (transport === 'codex-cli') return codexReview(config, instructions, input, invokeCodex);
   await config.beforeReviewSend?.();
+  observe('provider_started', { transport });
   const response = await request('https://api.openai.com/v1/responses', {
     method: 'POST',
     redirect: 'error',
@@ -578,12 +660,28 @@ export async function modelReview(config, { detail, submission }, request = fetc
     }),
   });
   if (!response.ok) {
-    await response.body?.cancel();
+    const failure = await response.json().catch(() => null);
+    observe('provider_usage', {
+      usage: reportedUsage({
+        input_tokens: failure?.usage?.input_tokens,
+        output_tokens: failure?.usage?.output_tokens,
+        cached_input_tokens: failure?.usage?.input_tokens_details?.cached_tokens,
+        reasoning_output_tokens: failure?.usage?.output_tokens_details?.reasoning_tokens,
+      }),
+    });
     const error = { message: 'Review request was rate-limited.', code: 'RATE_LIMITED' };
     if (response.status === 429) throw new ReviewLaunchError(error);
     throw new Error(`Review service returned HTTP ${response.status}.`);
   }
   const data = await response.json();
+  observe('provider_usage', {
+    usage: reportedUsage({
+      input_tokens: data.usage?.input_tokens,
+      output_tokens: data.usage?.output_tokens,
+      cached_input_tokens: data.usage?.input_tokens_details?.cached_tokens,
+      reasoning_output_tokens: data.usage?.output_tokens_details?.reasoning_tokens,
+    }),
+  });
   const content = data.output?.flatMap((item) => (item.type === 'message' ? item.content : []));
   if (data.status !== 'completed' || content?.length !== 1 || content[0].type !== 'output_text')
     throw new Error('Review service did not return one complete decision.');
@@ -594,8 +692,9 @@ export async function modelReview(config, { detail, submission }, request = fetc
   }
 }
 
-async function main() {
+export async function main(args = process.argv.slice(2), dependencies = {}) {
   const { values } = parseArgs({
+    args,
     options: {
       config: { type: 'string' },
       project: { type: 'string' },
@@ -618,7 +717,10 @@ async function main() {
   if (values.project && config.projectId !== values.project)
     throw new Error('Watcher config targets a different project than --project.');
   const runtime = await realpath(config.runtime);
-  if (runtime !== (await realpath(fileURLToPath(new URL('../dist/runtime.js', import.meta.url)))))
+  if (
+    !dependencies.createRuntime &&
+    runtime !== (await realpath(fileURLToPath(new URL('../dist/runtime.js', import.meta.url))))
+  )
     throw new Error('Launch the dispatcher from the same immutable release as the configured runtime.');
   const workspace = await realpath(config.workspace);
   const evidenceRoot = await realpath(config.evidenceRoot);
@@ -631,9 +733,13 @@ async function main() {
     throw new Error('bindingReviews must be a boolean.');
   if (config.bindingReviews && transport !== 'codex-cli')
     throw new Error('Binding reviews require codex-cli.');
+  if (config.enabled !== undefined && typeof config.enabled !== 'boolean')
+    throw new Error('enabled must be boolean.');
   const apiKey = transport === 'openai-responses' ? process.env.REVIEW_OPENAI_API_KEY?.trim() : undefined;
-  if (transport === 'codex-cli') await checkCodex(config);
-  else if (!apiKey) throw new Error('Set REVIEW_OPENAI_API_KEY to a dedicated OpenAI project key.');
+  if (config.enabled !== false) {
+    if (transport === 'codex-cli') await checkCodex(config, dependencies.invokeCodex);
+    else if (!apiKey) throw new Error('Set REVIEW_OPENAI_API_KEY to a dedicated OpenAI project key.');
+  }
   if (values.check) {
     console.log(
       JSON.stringify({
@@ -646,7 +752,8 @@ async function main() {
     );
     return;
   }
-  const { createRuntime } = await import(pathToFileURL(runtime).href);
+  const createRuntime =
+    dependencies.createRuntime ?? (await import(pathToFileURL(runtime).href)).createRuntime;
   const app = createRuntime({
     STORAGE_ADAPTER: 'sqlite',
     SQLITE_PATH: sqlite,
@@ -655,35 +762,148 @@ async function main() {
   });
   await mkdir(dirname(config.ledger), { recursive: true, mode: 0o700 });
   const db = openLedger(config.ledger);
-  const report = (event, data = {}) =>
-    console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data }));
+  const now = dependencies.now ?? Date.now;
+  const instanceId = randomUUID();
+  let issue = null;
+  const output =
+    dependencies.report ??
+    ((event, data = {}) =>
+      console.log(JSON.stringify({ time: new Date(now()).toISOString(), event, ...data })));
+  const pendingIssue = (code) =>
+    code === 'REVIEW_WATCHER_BUSY'
+      ? code
+      : transientLaunchCodes.has(code)
+        ? 'PROVIDER_UNAVAILABLE'
+        : 'REVIEW_FAILED';
+  const report = (event, data = {}) => {
+    if (event === 'review_failed') issue = pendingIssue(data.code);
+    if (event === 'record_failed') issue = 'RECORD_FAILED';
+    output(event, data);
+  };
+  let state = config.enabled === false ? 'disabled' : 'healthy';
+  let lastOperation;
+  const observation = (active, operationId) => ({
+    project_id: config.projectId,
+    source: 'standalone',
+    instance_id: instanceId,
+    reviewer_id: config.reviewerId,
+    authority: config.bindingReviews ? 'binding' : 'advisory',
+    state,
+    active,
+    operation_id: operationId,
+    issue,
+    generation: null,
+    observed_at: new Date(now()).toISOString(),
+  });
+  const observe = async (active, operationId) =>
+    app.storage.observeReviewWatcher?.(observation(active, operationId));
+  const authorize = async () => {
+    if (await app.storage.reviewDispatch?.(config.projectId))
+      throw Object.assign(new Error('Shared review enrollment superseded this standalone watcher.'), {
+        code: 'REVIEW_DISPATCH_REVOKED',
+      });
+    const watchers = (await app.storage.reviewWatchers?.(config.projectId)) ?? [];
+    if (
+      watchers.some(
+        (row) =>
+          (row.active && row.instance_id !== instanceId) ||
+          (row.conflict_at && Date.parse(row.conflict_at) > now() - 60_000),
+      )
+    )
+      throw Object.assign(new Error('Another observed review call is active.'), {
+        code: 'REVIEW_WATCHER_BUSY',
+      });
+  };
+  let pulse = Promise.resolve();
+  const heartbeat = setInterval(() => {
+    pulse = pulse
+      .then(() => observe())
+      .catch(() => report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' }));
+  }, scanIntervalMs);
   try {
+    await observe(false);
+    if (config.enabled === false) return;
     report('watching', { project: config.projectId, reviewer: config.reviewerId });
     do {
+      issue = null;
       try {
+        if (lastOperation?.pending) {
+          state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+          await observe(false, lastOperation.id);
+          lastOperation.pending = false;
+        }
         await scanReviews({
           ...config,
           app,
           db,
+          now,
           report,
-          review: (request) =>
-            modelReview(
-              {
-                ...config,
-                apiKey,
-                reportEvidenceCoverage: (criteria) =>
-                  report('review_evidence_coverage', { submission: request.submission.id, criteria }),
-              },
-              request,
-            ),
+          reportPending: ({ code }) => {
+            issue ??= pendingIssue(code);
+          },
+          authorize,
+          async review(request) {
+            const operationId = randomUUID();
+            const operation = { id: operationId, pending: false };
+            let admitted = false;
+            try {
+              return await modelReview(
+                {
+                  ...config,
+                  apiKey,
+                  async beforeReviewSend() {
+                    await authorize();
+                    if (
+                      !(await app.beginReviewProvider(config.reviewerId, observation(undefined, operationId)))
+                    )
+                      throw new ReviewLaunchError({
+                        message: 'Another observed review call is active.',
+                        code: 'REVIEW_WATCHER_BUSY',
+                      });
+                    admitted = true;
+                    lastOperation = operation;
+                  },
+                  reportEvidenceCoverage: (criteria) =>
+                    report('review_evidence_coverage', { submission: request.submission.id, criteria }),
+                },
+                request,
+                dependencies.fetch ?? fetch,
+                dependencies.invokeCodex,
+              );
+            } finally {
+              if (admitted) {
+                operation.pending = true;
+                try {
+                  state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+                  await observe(false, operationId);
+                  operation.pending = false;
+                } catch {
+                  report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+                }
+              }
+            }
+          },
         });
       } catch (error) {
-        report('scan_failed', { code: error.code ?? 'ERROR' });
-        if (values.once) process.exitCode = 1;
+        if (error.code !== 'REVIEW_DISPATCH_REVOKED') {
+          issue = error.code === 'REVIEW_WATCHER_BUSY' ? error.code : 'REVIEW_DISPATCH_ERROR';
+          report('scan_failed', { code: error.code ?? 'ERROR' });
+          if (values.once) process.exitCode = 1;
+        }
       }
-      if (!values.once) await delay(scanIntervalMs);
+      state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+      await observe(false);
+      if (!values.once) await (dependencies.delay ?? delay)(scanIntervalMs);
     } while (!values.once);
   } finally {
+    clearInterval(heartbeat);
+    await pulse;
+    state = config.enabled === false ? 'disabled' : 'offline';
+    try {
+      await observe(false, lastOperation?.id);
+    } catch {
+      report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+    }
     db.close();
     await Promise.all([app.storage.close(), app.searchAdapter.close()]);
   }

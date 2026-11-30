@@ -11,6 +11,81 @@ const verdict = { decision: 'approve', feedback: 'fixture covered' };
 const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } };
 const start = { type: 'turn.started' };
 const end = { type: 'turn.completed' };
+it('observes only reported usage metadata on successful and failed native turns', async () => {
+  const observations: any[] = [];
+  const options = {
+    ...config,
+    observeReview: (type: string, data: unknown) => observations.push({ type, data }),
+  };
+  await codexReview(options, 'PRIVATE_INSTRUCTIONS', 'PRIVATE_EVIDENCE', async () => ({
+    stdout: [
+      start,
+      message,
+      {
+        ...end,
+        usage: {
+          input_tokens: 20,
+          output_tokens: 4,
+          cached_input_tokens: 3,
+          reasoning_output_tokens: 2,
+          prompt: 'PRIVATE_PROMPT',
+        },
+      },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n'),
+  }));
+  assert.equal(observations[0].type, 'provider_started');
+  assert.equal(observations[1].data.usage.input_tokens, 20);
+  assert.equal(observations[1].data.usage.cached_input_tokens, 3);
+  assert.equal(observations[1].data.usage.cache_write_input_tokens, null);
+  assert.doesNotMatch(JSON.stringify(observations), /PRIVATE_/);
+  observations.length = 0;
+  await assert.rejects(
+    codexReview(options, 'PRIVATE_INSTRUCTIONS', 'PRIVATE_EVIDENCE', async () => ({
+      stdout: [
+        start,
+        {
+          type: 'turn.failed',
+          usage: { input_tokens: 9, output_tokens: 1 },
+          error: { message: 'PRIVATE_ERROR' },
+        },
+      ]
+        .map((event) => JSON.stringify(event))
+        .join('\n'),
+    })),
+  );
+  assert.equal(observations[1].data.usage.input_tokens, 9);
+  assert.doesNotMatch(JSON.stringify(observations), /PRIVATE_/);
+  observations.length = 0;
+  await assert.rejects(
+    codexReview(options, 'PRIVATE_INSTRUCTIONS', 'PRIVATE_EVIDENCE', (_binary, _args, cwd, input) =>
+      runCodex(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `import {readFileSync} from 'node:fs'; readFileSync(0); console.log(${JSON.stringify(
+            [
+              start,
+              {
+                type: 'turn.failed',
+                usage: { input_tokens: 14, output_tokens: 3 },
+                error: { message: 'PRIVATE_NATIVE_ERROR' },
+              },
+            ]
+              .map((event) => JSON.stringify(event))
+              .join('\n'),
+          )}); process.exitCode=1;`,
+        ],
+        cwd,
+        input,
+      ),
+    ),
+  );
+  assert.equal(observations[1].data.usage.input_tokens, 14);
+  assert.doesNotMatch(JSON.stringify(observations), /PRIVATE_/);
+});
 it('pins the optional signed-in Headroom route to the private loopback proxy', async () => {
   await assert.rejects(checkCodex({ ...config, reviewProxy: 'remote' }, assert.fail), /reviewProxy/);
   const result = await codexReview(

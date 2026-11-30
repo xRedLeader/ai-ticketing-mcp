@@ -56,7 +56,40 @@ export interface ReviewDispatch {
   generation: string;
   heartbeat_at: string | null;
   issue: string | null;
+  authority: 'advisory' | 'binding';
+  provider: 'openai';
+  evidence_scope: 'submission_and_project_evidence';
+  backlog: 'future_only' | 'include_pending';
+  after_event_seq: number;
 }
+export interface ReviewWatcher {
+  project_id: string;
+  source: 'shared' | 'standalone';
+  instance_id: string;
+  reviewer_id: string;
+  authority: 'binding' | 'advisory' | 'none';
+  state: 'healthy' | 'offline' | 'disabled' | 'yielded';
+  observed_at: string;
+  generation: string | null;
+  active: boolean;
+  operation_id: string | null;
+  conflict_at: string | null;
+  issue:
+    | 'PROVIDER_UNAVAILABLE'
+    | 'REVIEW_WATCHER_BUSY'
+    | 'REVIEW_FAILED'
+    | 'RECORD_FAILED'
+    | 'REVIEW_DISPATCH_ERROR'
+    | null;
+}
+export type ReviewWatcherObservation = Omit<
+  ReviewWatcher,
+  'conflict_at' | 'active' | 'issue' | 'operation_id'
+> & {
+  active?: boolean;
+  operation_id?: string | null;
+  issue?: ReviewWatcher['issue'];
+};
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
   id: string;
@@ -641,6 +674,8 @@ export interface Query<T> {
   offset?: number;
 }
 export interface Reader {
+  reviewWatchers?(projectId: string): Promise<ReviewWatcher[]>;
+  pendingReviewCount?(projectId: string): Promise<number>;
   reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
   /** Enrolled projects only, ordered by project_id with an exclusive cursor. */
   reviewDispatches?(limit: number, afterProjectId?: string): Promise<ReviewDispatch[]>;
@@ -673,8 +708,17 @@ export interface Reader {
   find<K extends Table>(table: K, query?: Query<Tables[K]>): Promise<Tables[K][]>;
 }
 export interface Transaction extends Reader {
+  setReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** null/null disables; an unchanged association preserves generation and health. */
-  setReviewDispatch?(projectId: string, reviewerId: string | null, target: string | null): Promise<void>;
+  setReviewDispatch?(
+    projectId: string,
+    reviewerId: string | null,
+    target: string | null,
+    consent?: Pick<
+      ReviewDispatch,
+      'authority' | 'provider' | 'evidence_scope' | 'backlog' | 'after_event_seq'
+    >,
+  ): Promise<void>;
   /** Current automatic assignment provenance, including legacy same-actor pins. */
   automaticallyAssigned?(ticket: Ticket): Promise<boolean>;
   /** Serialize only reference writers/retrieval (shared) with operator retirement (exclusive). */
@@ -689,6 +733,7 @@ export interface Transaction extends Reader {
   remove<K extends Table>(table: K, id: string): Promise<void>;
 }
 export interface StorageAdapter extends Reader {
+  observeReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** False when enrollment changed or was disabled before this host update. */
   heartbeatReviewDispatch?(
     projectId: string,

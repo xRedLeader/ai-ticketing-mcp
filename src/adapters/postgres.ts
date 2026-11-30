@@ -21,10 +21,13 @@ import {
   type Note,
   type SchedulingPolicy,
   type ReviewDispatch,
+  type ReviewWatcher,
+  type ReviewWatcherObservation,
 } from '../contracts.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
 import { milestoneProgress, milestoneProgressSql } from './milestones.js';
+import { nextReviewWatcher } from '../review-route.js';
 
 const knowledgeColumns = [
   'id',
@@ -395,6 +398,7 @@ function decode(row: Record<string, unknown>) {
           ? value.toISOString()
           : key === 'seq' ||
               key === 'event_seq' ||
+              key === 'after_event_seq' ||
               key === 'cursor' ||
               (key === 'exit_code' && value !== null)
             ? Number(value)
@@ -415,6 +419,53 @@ function repository(db: Executor): Transaction {
     return `"${key}"`;
   };
   return {
+    async reviewWatchers(projectId) {
+      return (
+        await db.query('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
+      ).rows.map(decode) as unknown as ReviewWatcher[];
+    },
+    async setReviewWatcher(incoming) {
+      if (incoming.source === 'shared' && incoming.state === 'healthy') {
+        const registration = (
+          await db.query('SELECT generation FROM review_dispatches WHERE project_id=$1', [
+            incoming.project_id,
+          ])
+        ).rows[0];
+        if (registration?.generation !== incoming.generation) return;
+      }
+      const row = (
+        await db.query('SELECT * FROM review_watchers WHERE project_id=$1 AND source=$2', [
+          incoming.project_id,
+          incoming.source,
+        ])
+      ).rows[0];
+      const next = nextReviewWatcher(row ? (decode(row) as unknown as ReviewWatcher) : null, incoming);
+      await db.query(
+        'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
+        [
+          next.project_id,
+          next.source,
+          next.instance_id,
+          next.reviewer_id,
+          next.authority,
+          next.state,
+          next.observed_at,
+          next.generation,
+          next.active,
+          next.conflict_at,
+          next.issue,
+          next.operation_id,
+        ],
+      );
+    },
+    async pendingReviewCount(projectId) {
+      return (
+        await db.query(
+          "SELECT count(*)::float AS count FROM tickets WHERE project_id=$1 AND status='in_review'",
+          [projectId],
+        )
+      ).rows[0]!.count;
+    },
     async reviewDispatch(projectId) {
       const row = (await db.query('SELECT * FROM review_dispatches WHERE project_id=$1', [projectId]))
         .rows[0];
@@ -435,7 +486,18 @@ function repository(db: Executor): Transaction {
             );
       return rows.rows.map(decode) as unknown as ReviewDispatch[];
     },
-    async setReviewDispatch(projectId, reviewerId, target) {
+    async setReviewDispatch(
+      projectId,
+      reviewerId,
+      target,
+      consent = {
+        authority: 'binding',
+        provider: 'openai',
+        evidence_scope: 'submission_and_project_evidence',
+        backlog: 'include_pending',
+        after_event_seq: 0,
+      },
+    ) {
       ensure(
         (reviewerId === null) === (target === null),
         'INVALID_INPUT',
@@ -451,8 +513,18 @@ function repository(db: Executor): Transaction {
         'Review target must be a configured alias.',
       );
       await db.query(
-        'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation) VALUES($1,$2,$3,$4) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,heartbeat_at=NULL,issue=NULL WHERE review_dispatches.reviewer_id<>excluded.reviewer_id OR review_dispatches.target<>excluded.target',
-        [projectId, reviewerId, target, randomUUID()],
+        'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation,authority,provider,evidence_scope,backlog,after_event_seq) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,authority=excluded.authority,provider=excluded.provider,evidence_scope=excluded.evidence_scope,backlog=excluded.backlog,after_event_seq=excluded.after_event_seq,heartbeat_at=NULL,issue=NULL WHERE (review_dispatches.reviewer_id,review_dispatches.target,review_dispatches.authority,review_dispatches.provider,review_dispatches.evidence_scope,review_dispatches.backlog,review_dispatches.after_event_seq) IS DISTINCT FROM (excluded.reviewer_id,excluded.target,excluded.authority,excluded.provider,excluded.evidence_scope,excluded.backlog,excluded.after_event_seq)',
+        [
+          projectId,
+          reviewerId,
+          target,
+          randomUUID(),
+          consent.authority,
+          consent.provider,
+          consent.evidence_scope,
+          consent.backlog,
+          consent.after_event_seq,
+        ],
       );
     },
     async executionStatusCounts(projectId, ticketId) {
@@ -703,6 +775,15 @@ function repository(db: Executor): Transaction {
 const snapshotClients = new WeakMap<Reader, { pool: pg.Pool; client: pg.PoolClient }>();
 
 export class PostgresStorage implements StorageAdapter {
+  reviewWatchers(projectId: string) {
+    return this.reader.reviewWatchers!(projectId);
+  }
+  observeReviewWatcher(observation: ReviewWatcherObservation) {
+    return this.transaction(observation.project_id, async (tx) => tx.setReviewWatcher!(observation));
+  }
+  pendingReviewCount(projectId: string) {
+    return this.reader.pendingReviewCount!(projectId);
+  }
   reviewDispatch(projectId: string) {
     return this.reader.reviewDispatch!(projectId);
   }
@@ -814,6 +895,8 @@ export class PostgresStorage implements StorageAdapter {
         executionStatusCounts,
         reviewDispatch,
         reviewDispatches,
+        pendingReviewCount,
+        reviewWatchers,
       } = repository(client);
       const reader = {
         get,
@@ -824,6 +907,8 @@ export class PostgresStorage implements StorageAdapter {
         executionStatusCounts,
         reviewDispatch,
         reviewDispatches,
+        pendingReviewCount,
+        reviewWatchers,
       };
       snapshotClients.set(reader, { pool: this.pool, client });
       let result: T;

@@ -75,6 +75,11 @@ export function registerReviewDispatchStorageContractTests(
         generation: first.generation,
         heartbeat_at: null,
         issue: null,
+        authority: 'binding',
+        provider: 'openai',
+        evidence_scope: 'submission_and_project_evidence',
+        backlog: 'include_pending',
+        after_event_seq: 0,
       });
       assert.match(first.generation, /^[0-9a-f-]{36}$/);
       const at = '2026-01-02T03:04:05.000Z';

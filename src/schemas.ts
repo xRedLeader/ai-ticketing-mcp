@@ -17,6 +17,22 @@ const dispatchTarget = z
   .string()
   .regex(/^[a-z][a-z0-9_-]{0,63}$/)
   .describe('Operator-defined dispatcher target alias.');
+const reviewRoute = {
+  review_authority: z.enum(['advisory', 'binding']).optional(),
+  dispatch_trigger: z.literal('submission').optional(),
+  review_provider: z.literal('openai').optional(),
+  review_evidence_scope: z.literal('submission_and_project_evidence').optional(),
+  review_backlog: z.enum(['future_only', 'include_pending']).optional(),
+  preview_token: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+};
+const reviewRouteConsistent = (value: Record<string, unknown>) =>
+  value.review_dispatch === 'automatic'
+    ? !!value.dispatch_target
+    : value.dispatch_target === undefined &&
+      Object.keys(reviewRoute).every((key) => value[key] === undefined);
 const checkpointFields = {
   progress: text.max(16000),
   remaining: z.array(text.max(2000)).max(50).default([]),
@@ -230,14 +246,19 @@ export const schemas = {
       name: text.max(200),
       instructions: z.string().max(16000).default(''),
       policy: z.enum(['self', 'independent', 'human']).default('independent'),
-      reviewer_actor_id: id.optional().describe('Registered reviewer required for independent review.'),
+      reviewer_actor_id: id
+        .optional()
+        .describe(
+          'Registered verifier; independent requires one. Human policy always requires human final sign-off, even with an advisory agent.',
+        ),
       review_dispatch: z.literal('automatic').optional(),
       dispatch_target: dispatchTarget.optional(),
+      ...reviewRoute,
       scheduling_policy: schedulingPolicy.optional(),
       execution_hints: executionHintsSchema.optional(),
     })
     .strict()
-    .refine((value) => !!value.review_dispatch === !!value.dispatch_target, {
+    .refine(reviewRouteConsistent, {
       message: 'Automatic review requires review_dispatch and dispatch_target together.',
       path: ['dispatch_target'],
     }),
@@ -249,23 +270,42 @@ export const schemas = {
       name: text.max(200).optional(),
       instructions: z.string().max(16000).optional(),
       policy: z.enum(['self', 'independent', 'human']).optional(),
-      reviewer_actor_id: id.optional().describe('Project verifier or admin for independent review.'),
+      reviewer_actor_id: id
+        .optional()
+        .describe('Select a project verifier or admin for independent or human sign-off.'),
+      review_dispatch: z.enum(['automatic', 'manual']).optional(),
+      dispatch_target: dispatchTarget.optional(),
+      ...reviewRoute,
       scheduling_policy: schedulingPolicy.nullable().optional(),
       execution_hints: executionHintsSchema.optional(),
     })
-    .strict(),
+    .strict()
+    .refine(reviewRouteConsistent, {
+      message: 'Route fields require review_dispatch automatic and dispatch_target.',
+    }),
   project_dispatcher_register: z
     .object({
       ...project,
       ...mutation,
       review_dispatch: z.enum(['automatic', 'manual']),
       dispatch_target: dispatchTarget.optional(),
+      ...reviewRoute,
     })
     .strict()
-    .refine((value) => (value.review_dispatch === 'automatic') === !!value.dispatch_target, {
+    .refine(reviewRouteConsistent, {
       message: 'Provide dispatch_target only for automatic review.',
       path: ['dispatch_target'],
     }),
+  project_dispatcher_preview: z
+    .object({
+      project_id: id.optional(),
+      policy: z.enum(['self', 'independent', 'human']).optional(),
+      reviewer_actor_id: id.optional(),
+      review_dispatch: z.literal('automatic'),
+      dispatch_target: dispatchTarget,
+      ...reviewRoute,
+    })
+    .strict(),
   member_set: z
     .object({
       ...project,
@@ -537,6 +577,7 @@ export const readOperations = new Set<Operation>([
   'run_timeline',
   'project_list',
   'project_get',
+  'project_dispatcher_preview',
   'ticket_get',
   'ticket_history',
   'ticket_list',
@@ -584,12 +625,15 @@ export const descriptions: Record<Operation, string> = {
   ticket_github_refresh:
     'Link or refresh a configured repository PR and read immutable checks for its exact head SHA.',
   project_list: 'List accessible projects.',
-  project_get: 'Read project instructions, policy, members and automatic review dispatcher health.',
+  project_get: 'Read project policy, verifier, members and observed review route.',
   project_create:
-    'Create a project. Independent review requires reviewer_actor_id. Opt in with review_dispatch automatic and an operator-defined dispatch_target alias. Requires system administrator access.',
-  project_update: 'Update project instructions or policy with revision protection. Requires project admin.',
+    'Create a project. Select a verifier for independent review; human policy always requires human final sign-off. Automatic routes require explicit authority, trigger, OpenAI packet/evidence consent and backlog choice plus project_dispatcher_preview with no project_id (zero pending). System admin only.',
+  project_update:
+    'Update project policy/verifier with revision protection. To change an automatic route, preview its proposed policy/reviewer and explicit consent first. Human sign-off permits advisory automation only. Project admin required.',
   project_dispatcher_register:
-    'Project admin only. Enroll the selected independent agent reviewer with review_dispatch automatic and an operator-defined dispatch_target alias, or disable with manual. Retry the same request with the same idempotency key.',
+    'Project admin only. Apply an explicit advisory or binding OpenAI route using project_dispatcher_preview first. Choose future_only or include_pending. Advisory never approves or rejects. Manual revokes the route, but cannot recall evidence already sent. Reuse the idempotency key for an identical retry.',
+  project_dispatcher_preview:
+    'Preview pending submission count and provider/evidence consent before automatic review. Project admin only; omit project_id for a new project (zero pending, system admin required). Supply the proposed policy/reviewer when changing them. Pass the returned preview_token to create/update/register. Already-sent evidence cannot be recalled.',
   member_set:
     'Grant a registered identity a project role, or remove it with role none. The last admin cannot be removed. Requires project admin.',
   tickets_create:

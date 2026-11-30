@@ -190,6 +190,16 @@ it('recovers an abruptly interrupted review and discards superseded feedback', a
         },
       );
       t.diagnostic('Restarted dispatcher recovered the interrupted submission on attempt 2');
+      const observations = db
+        .prepare('SELECT observation FROM review_observations WHERE submission_id=?')
+        .all(interrupted.submission.id)
+        .map((row: any) => JSON.parse(row.observation));
+      assert.equal(observations.filter((row: any) => row.type === 'attempt_started').length, 2);
+      assert.equal(observations.filter((row: any) => row.type === 'attempt_interrupted').length, 1);
+      assert.equal(
+        observations.find((row: any) => row.type === 'attempt_interrupted').attempt_id,
+        observations.find((row: any) => row.type === 'attempt_started').attempt_id,
+      );
 
       t.mock.timers.enable({ apis: ['setInterval'] });
       const contested = await submit();

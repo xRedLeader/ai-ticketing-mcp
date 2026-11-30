@@ -13,13 +13,27 @@ import { createMcpServer } from '../src/mcp.js';
 import { profileOperations } from '../src/profiles.js';
 import { schemas } from '../src/schemas.js';
 import { fixture, hasCode } from '../src/testing/contracts.js';
+import { explicitReviewRoute, reviewConsent } from './fixtures/review-route.js';
 
 async function withFixture(work: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
   const directory = await mkdtemp(join(tmpdir(), 'ticketing-project-dispatcher-'));
   const adapters = createSqliteAdapters(join(directory, 'tickets.sqlite'));
   try {
     await adapters.storage.migrate();
-    await work(await fixture(adapters));
+    const f = await fixture(adapters);
+    const call = f.call;
+    f.call = async (actorId, operation, input = {}) =>
+      call(
+        actorId,
+        operation,
+        input.review_dispatch === 'automatic'
+          ? await explicitReviewRoute((name, args) => f.app.execute(actorId, name, args), {
+              project_id: f.project.id,
+              ...input,
+            })
+          : input,
+      );
+    await work(f);
   } finally {
     await adapters.search.close();
     await adapters.storage.close();
@@ -29,7 +43,7 @@ async function withFixture(work: (f: Awaited<ReturnType<typeof fixture>>) => Pro
   }
 }
 
-const automatic = { review_dispatch: 'automatic', dispatch_target: 'local-review' };
+const automatic = { review_dispatch: 'automatic', dispatch_target: 'local-review', ...reviewConsent };
 async function selectAgent(f: Awaited<ReturnType<typeof fixture>>) {
   await f.call(f.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
   return f.call(f.admin.id, 'project_update', {
@@ -80,7 +94,11 @@ it('publishes object schemas and enforces write scope through the MCP client', a
       }
       const request = {
         name: 'project_dispatcher_register',
-        arguments: { project_id: f.project.id, idempotency_key: randomUUID(), ...automatic },
+        arguments: await explicitReviewRoute((name, args) => f.app.execute(f.admin.id, name, args), {
+          project_id: f.project.id,
+          idempotency_key: randomUUID(),
+          ...automatic,
+        }),
       };
       const denied = await client.callTool(request);
       assert.equal((denied.structuredContent as any).error.code, 'INSUFFICIENT_SCOPE');
@@ -100,13 +118,13 @@ it('defaults to manual and atomically creates automatic enrollment only for sele
   withFixture(async (f) => {
     const read = (await f.app.execute(f.admin.id, 'project_get', { project_id: f.project.id })) as any;
     assert.deepEqual(read.review_dispatch, { mode: 'manual' });
-    const create = {
+    const create = await explicitReviewRoute((name, args) => f.app.execute(f.admin.id, name, args), {
       key: 'AUTO',
       name: 'Enrolled project',
       reviewer_actor_id: f.other.id,
       idempotency_key: randomUUID(),
       ...automatic,
-    };
+    });
     await assert.rejects(f.app.execute(f.worker.id, 'project_create', create), hasCode('FORBIDDEN'));
     await assert.rejects(
       f.app.execute(f.admin.id, 'project_create', { ...create, reviewer_actor_id: f.reviewer.id }),
@@ -117,6 +135,12 @@ it('defaults to manual and atomically creates automatic enrollment only for sele
     assert.deepEqual(created.review_dispatch, {
       mode: 'automatic',
       target: 'local-review',
+      authority: 'binding',
+      trigger: 'submission',
+      provider: 'openai',
+      evidence_scope: 'submission_and_project_evidence',
+      backlog: 'include_pending',
+      after_event_seq: 0,
       heartbeat_at: null,
       issue: null,
       stale: true,
@@ -131,7 +155,8 @@ it('defaults to manual and atomically creates automatic enrollment only for sele
       ['project.created', 'project.dispatcher_registered'],
     );
     assert.equal(events[1]!.actor_id, f.admin.id);
-    assert.deepEqual(events[1]!.data, { reviewer_actor_id: f.other.id, dispatch_target: 'local-review' });
+    assert.equal(events[1]!.data.reviewer_actor_id, f.other.id);
+    assert.equal(events[1]!.data.dispatch_target, 'local-review');
   }));
 
 it('requires project admin, an independent policy, and the selected agent verifier for enrollment', async () =>
@@ -156,7 +181,11 @@ it('requires project admin, an independent policy, and the selected agent verifi
 it('retains heartbeat and audit history on identical enrollment and fences new targets or manual disable', async () =>
   withFixture(async (f) => {
     await selectAgent(f);
-    const input = { project_id: f.project.id, idempotency_key: randomUUID(), ...automatic };
+    const input = await explicitReviewRoute((name, args) => f.app.execute(f.admin.id, name, args), {
+      project_id: f.project.id,
+      idempotency_key: randomUUID(),
+      ...automatic,
+    });
     const first = await f.app.execute(f.admin.id, 'project_dispatcher_register', input);
     const saved = (await f.storage.reviewDispatch!(f.project.id))!;
     const seq = (await f.storage.get('projects', f.project.id))!.event_seq;

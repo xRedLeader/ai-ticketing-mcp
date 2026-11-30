@@ -1,4 +1,6 @@
 export { Application, createApplication } from './application.js';
+export { effectiveReviewRoute, reviewObservationWindowMs, standaloneReviewActive } from './review-route.js';
+export type { EffectiveReviewRoute } from './review-route.js';
 export type { ApplicationOptions } from './application.js';
 export * from './contracts.js';
 export { schemas, descriptions, readOperations } from './schemas.js';

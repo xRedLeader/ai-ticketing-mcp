@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { bindingCall, bindingCallSchema } from './scoped-review-tool.mjs';
+import { codexUsage } from './review-observations.mjs';
 
 const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import.meta.url));
 // The pinned CLI reports its disabled code-mode host as an error item before the turn starts.
@@ -46,6 +47,7 @@ export class ReviewLaunchError extends Error {
   constructor(cause) {
     super(cause.message, { cause });
     this.code = cause.code;
+    this.reviewUsage = cause.reviewUsage;
   }
 }
 
@@ -88,11 +90,16 @@ export function runCodex(binary, args, cwd, input) {
           rateLimited(stdout)
         )
           return reject(
-            new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' }),
+            new ReviewLaunchError({
+              message: 'Review request was rate-limited.',
+              code: 'RATE_LIMITED',
+              reviewUsage: codexUsage(stdout),
+            }),
           );
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
         );
+        failure.reviewUsage = codexUsage(stdout);
         reject(
           error.syscall?.startsWith('spawn')
             ? new ReviewLaunchError({ message: failure.message, code: error.code })
@@ -204,7 +211,15 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       '-',
     ];
     await config.beforeReviewSend?.();
-    const { stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input);
+    config.observeReview?.('provider_started', { transport: 'codex-cli' });
+    let stdout;
+    try {
+      ({ stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input));
+    } catch (error) {
+      if (error.reviewUsage) config.observeReview?.('provider_usage', { usage: error.reviewUsage });
+      throw error;
+    }
+    config.observeReview?.('provider_usage', { usage: codexUsage(stdout) });
     if (rateLimited(stdout))
       throw new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' });
     try {
