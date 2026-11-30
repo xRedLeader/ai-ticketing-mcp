@@ -6,7 +6,9 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 const credentials = JSON.parse(readFileSync(0, 'utf8'));
 const resource = new URL(process.env.OAUTH_AUDIENCE);
 const issuer = new URL(process.env.OAUTH_ISSUER);
+assert.notEqual(process.env.NODE_TLS_REJECT_UNAUTHORIZED, '0', 'TLS verification must remain enabled.');
 assert.equal(resource.protocol, 'https:');
+assert.equal(issuer.protocol, 'https:', 'OAuth issuer must use HTTPS before sending client credentials.');
 assert.equal(credentials.issuer, issuer.href);
 assert.equal((await fetch(resource, { redirect: 'error' })).status, 401);
 const discovery = await fetch(new URL('/.well-known/oauth-protected-resource/mcp', resource), {
