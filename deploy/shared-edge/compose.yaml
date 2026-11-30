@@ -95,7 +95,7 @@ services:
       test:
         [
           'CMD-SHELL',
-          'test -s /tmp/review-host.pid && grep -qx node "/proc/$$(cat /tmp/review-host.pid)/comm"',
+          'test -s /tmp/review-host.pid && grep -Fzxq /app/examples/review-dispatch-host.mjs "/proc/$$(cat /tmp/review-host.pid)/cmdline"',
         ]
       interval: 30s
       timeout: 10s
