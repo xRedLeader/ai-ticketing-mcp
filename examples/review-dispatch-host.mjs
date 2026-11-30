@@ -192,7 +192,8 @@ export async function createReviewHost(input, dependencies = {}) {
   const now = dependencies.now ?? Date.now;
   const instanceId = randomUUID();
   const observed = new Map();
-  const observation = (enrollment, state = 'healthy', active) => ({
+  const operations = new Map();
+  const observation = (enrollment, state = 'healthy', active, operationId) => ({
     project_id: enrollment.project_id,
     source: 'shared',
     instance_id: instanceId,
@@ -201,6 +202,7 @@ export async function createReviewHost(input, dependencies = {}) {
     generation: enrollment.generation,
     state,
     active,
+    operation_id: operationId,
     observed_at: new Date(now()).toISOString(),
   });
   const report =
@@ -276,14 +278,6 @@ export async function createReviewHost(input, dependencies = {}) {
               ...config,
               ...paths,
               bindingReviews: enrollment.authority === 'binding',
-              async beforeReviewSend() {
-                await authorize();
-                if (!(await app.beginReviewProvider(enrollment.reviewer_id, observation(enrollment))))
-                  throw new ReviewLaunchError({
-                    message: 'Another observed review call is active.',
-                    code: 'REVIEW_WATCHER_BUSY',
-                  });
-              },
             };
             await scanReviews({
               app,
@@ -312,8 +306,30 @@ export async function createReviewHost(input, dependencies = {}) {
               },
               now,
               async review(request) {
+                const operationId = randomUUID();
+                operations.set(enrollment.project_id, { generation: enrollment.generation, id: operationId });
                 try {
-                  return await modelReview(reviewConfig, request, undefined, dependencies.invokeCodex);
+                  return await modelReview(
+                    {
+                      ...reviewConfig,
+                      async beforeReviewSend() {
+                        await authorize();
+                        if (
+                          !(await app.beginReviewProvider(
+                            enrollment.reviewer_id,
+                            observation(enrollment, 'healthy', undefined, operationId),
+                          ))
+                        )
+                          throw new ReviewLaunchError({
+                            message: 'Another observed review call is active.',
+                            code: 'REVIEW_WATCHER_BUSY',
+                          });
+                      },
+                    },
+                    request,
+                    undefined,
+                    dependencies.invokeCodex,
+                  );
                 } finally {
                   try {
                     const current = await catalog.storage.reviewDispatch(enrollment.project_id);
@@ -322,6 +338,7 @@ export async function createReviewHost(input, dependencies = {}) {
                         enrollment,
                         current?.generation === enrollment.generation ? 'healthy' : 'yielded',
                         false,
+                        operationId,
                       ),
                     );
                   } catch {
@@ -375,7 +392,15 @@ export async function createReviewHost(input, dependencies = {}) {
         closed = true;
         for (const enrollment of observed.values()) {
           try {
-            await catalog.storage.observeReviewWatcher?.(observation(enrollment, 'offline', false));
+            const operation = operations.get(enrollment.project_id);
+            await catalog.storage.observeReviewWatcher?.(
+              observation(
+                enrollment,
+                'offline',
+                false,
+                operation?.generation === enrollment.generation ? operation.id : undefined,
+              ),
+            );
           } catch {
             report('watcher_observation_failed', {
               project: enrollment.project_id,

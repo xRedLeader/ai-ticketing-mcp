@@ -441,7 +441,7 @@ function repository(db: Executor): Transaction {
       ).rows[0];
       const next = nextReviewWatcher(row ? (decode(row) as unknown as ReviewWatcher) : null, incoming);
       await db.query(
-        'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue',
+        'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
         [
           next.project_id,
           next.source,
@@ -454,6 +454,7 @@ function repository(db: Executor): Transaction {
           next.active,
           next.conflict_at,
           next.issue,
+          next.operation_id,
         ],
       );
     },

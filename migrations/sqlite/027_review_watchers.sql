@@ -8,6 +8,7 @@ state TEXT NOT NULL CHECK(state IN ('healthy','offline','disabled','yielded')),
 observed_at TEXT NOT NULL,
 generation TEXT,
 active INTEGER NOT NULL CHECK(active IN (0,1)),
+operation_id TEXT,
 conflict_at TEXT,
 issue TEXT CHECK(issue IN ('PROVIDER_UNAVAILABLE','REVIEW_WATCHER_BUSY','REVIEW_FAILED','RECORD_FAILED','REVIEW_DISPATCH_ERROR')),
 PRIMARY KEY(project_id,source)

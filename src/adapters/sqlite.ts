@@ -461,7 +461,7 @@ function repository(db: DatabaseSync): Transaction {
         incoming,
       );
       db.prepare(
-        'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue',
+        'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
       ).run(
         next.project_id,
         next.source,
@@ -474,6 +474,7 @@ function repository(db: DatabaseSync): Transaction {
         Number(next.active),
         next.conflict_at,
         next.issue,
+        next.operation_id,
       );
     },
     async pendingReviewCount(projectId) {

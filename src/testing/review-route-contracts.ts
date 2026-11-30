@@ -36,6 +36,7 @@ function observation(f: Fixture, changes: Partial<ReviewWatcherObservation> = {}
     project_id: f.project.id,
     source: 'standalone',
     instance_id: randomUUID(),
+    operation_id: randomUUID(),
     reviewer_id: f.other.id,
     authority: 'binding',
     state: 'healthy',
@@ -60,6 +61,157 @@ export function registerReviewRouteContractTests(name: string, factory: () => Pr
       await a.dispose?.();
     }
   }
+  it(`${name}: exact provider completion survives clock rollback without releasing replacement work`, () =>
+    check(async (f, a) => {
+      await select(f);
+      const app = createApplication({ ...a, bindingReviewProjectId: f.project.id, now: () => f.clock.now });
+      const first = observation(f);
+      assert.equal(await app.beginReviewProvider(f.other.id, first), true);
+      advance(f, 10_000);
+      await f.storage.observeReviewWatcher!({
+        ...first,
+        operation_id: undefined,
+        observed_at: f.clock.now.toISOString(),
+      });
+      const active = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      advance(f, -20_000);
+      const terminal = {
+        ...first,
+        state: 'offline' as const,
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      };
+      for (const invalid of [
+        { ...terminal, operation_id: undefined },
+        { ...terminal, instance_id: randomUUID() },
+        { ...terminal, generation: randomUUID() },
+        {
+          ...first,
+          operation_id: undefined,
+          observed_at: f.clock.now.toISOString(),
+          issue: 'REVIEW_FAILED' as const,
+        },
+      ]) {
+        await f.storage.observeReviewWatcher!(invalid);
+        assert.deepEqual((await f.storage.reviewWatchers!(f.project.id))[0], active);
+      }
+      await f.storage.observeReviewWatcher!({ ...terminal, state: 'healthy' });
+      assert.equal((await f.storage.reviewWatchers!(f.project.id))[0]!.active, false);
+      assert.equal((await f.storage.reviewWatchers!(f.project.id))[0]!.observed_at, active.observed_at);
+      assert.equal(await app.beginReviewProvider(f.other.id, first), false);
+      const second = { ...first, operation_id: randomUUID(), observed_at: f.clock.now.toISOString() };
+      assert.equal(await app.beginReviewProvider(f.other.id, second), true);
+      const replacement = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      advance(f, 60_000);
+      await f.storage.observeReviewWatcher!({ ...terminal, observed_at: f.clock.now.toISOString() });
+      await f.storage.observeReviewWatcher!({
+        ...first,
+        active: true,
+        observed_at: f.clock.now.toISOString(),
+      });
+      assert.deepEqual((await f.storage.reviewWatchers!(f.project.id))[0], replacement);
+      advance(f, -70_000);
+      await f.storage.observeReviewWatcher!({
+        ...second,
+        state: 'offline',
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      });
+      const finished = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      assert.equal(finished.active, false);
+      assert.equal(finished.state, 'offline');
+      assert.equal(finished.observed_at, active.observed_at);
+      const restarted = observation(f);
+      assert.equal(await app.beginReviewProvider(f.other.id, restarted), true);
+      assert.equal((await f.storage.reviewWatchers!(f.project.id))[0]!.operation_id, restarted.operation_id);
+      assert.ok(!JSON.stringify(await route(f)).includes(restarted.operation_id!));
+    }));
+  it(`${name}: rollback release after revocation preserves disabled state and the exact old generation`, () =>
+    check(async (f, a) => {
+      await select(f);
+      const enrollment = await enroll(f);
+      const bound = (generation: string) =>
+        createApplication({
+          ...a,
+          bindingReviewProjectId: f.project.id,
+          bindingReviewGeneration: generation,
+          now: () => f.clock.now,
+        });
+      const first = observation(f, { source: 'shared', generation: enrollment.generation });
+      assert.equal(await bound(enrollment.generation).beginReviewProvider(f.other.id, first), true);
+      advance(f, 10_000);
+      await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+      const disabled = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      assert.equal(disabled.active, true);
+      assert.equal(disabled.state, 'disabled');
+      const replacement = await enroll(f);
+      advance(f, -20_000);
+      await f.storage.observeReviewWatcher!({
+        ...first,
+        generation: replacement.generation,
+        state: 'yielded',
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      });
+      assert.deepEqual((await f.storage.reviewWatchers!(f.project.id))[0], disabled);
+      await f.storage.observeReviewWatcher!({
+        ...first,
+        state: 'yielded',
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      });
+      const released = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      assert.equal(released.active, false);
+      assert.equal(released.state, 'disabled');
+      assert.equal(released.authority, 'none');
+      assert.equal(released.generation, enrollment.generation);
+      assert.equal(released.observed_at, disabled.observed_at);
+      const second = {
+        ...first,
+        generation: replacement.generation,
+        operation_id: randomUUID(),
+        observed_at: f.clock.now.toISOString(),
+      };
+      assert.equal(await bound(replacement.generation).beginReviewProvider(f.other.id, second), true);
+      await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+      advance(f, -1_000);
+      await f.storage.observeReviewWatcher!({
+        ...second,
+        state: 'offline',
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      });
+      const shutdown = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      assert.equal(shutdown.active, false);
+      assert.equal(shutdown.state, 'disabled');
+      assert.equal(shutdown.authority, 'none');
+      assert.equal(shutdown.observed_at, disabled.observed_at);
+      const next = await enroll(f);
+      const third = observation(f, { source: 'shared', generation: next.generation });
+      assert.equal(await bound(next.generation).beginReviewProvider(f.other.id, third), true);
+      const current = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      advance(f, 90_000);
+      await f.storage.observeReviewWatcher!({
+        ...second,
+        state: 'offline',
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      });
+      assert.deepEqual((await f.storage.reviewWatchers!(f.project.id))[0], current);
+      await f.storage.observeReviewWatcher!({
+        ...third,
+        state: 'healthy',
+        active: false,
+        observed_at: f.clock.now.toISOString(),
+      });
+      advance(f, -100_000);
+      await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+      const idleDisabled = (await f.storage.reviewWatchers!(f.project.id))[0]!;
+      assert.equal(idleDisabled.state, 'disabled');
+      assert.equal(idleDisabled.active, false);
+      assert.equal(idleDisabled.authority, 'none');
+      assert.equal((await route(f)).health, 'disabled');
+    }));
   it(`${name}: member MCP reads unknown, GAME binding and WCRAFT advisory without exposing watcher identity`, () =>
     check(async (f) => {
       await select(f);
@@ -265,11 +417,16 @@ export function registerReviewRouteContractTests(name: string, factory: () => Pr
       ]);
       assert.equal(starts.filter(Boolean).length, 1);
       const active = (await f.storage.reviewWatchers!(f.project.id))[0]!;
-      const current = { ...owner, instance_id: active.instance_id };
+      const current = { ...owner, instance_id: active.instance_id, operation_id: active.operation_id };
       advance(f, 1);
       await f.storage.observeReviewWatcher!({ ...current, observed_at: f.clock.now.toISOString() });
       assert.equal((await f.storage.reviewWatchers!(f.project.id))[0]!.active, true);
-      await f.storage.observeReviewWatcher!({ ...current, state: 'offline', active: false });
+      await f.storage.observeReviewWatcher!({
+        ...current,
+        state: 'offline',
+        active: false,
+        operation_id: undefined,
+      });
       assert.equal((await f.storage.reviewWatchers!(f.project.id))[0]!.active, true);
       await f.storage.observeReviewWatcher!({
         ...contender,

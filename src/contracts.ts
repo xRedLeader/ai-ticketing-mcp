@@ -72,6 +72,7 @@ export interface ReviewWatcher {
   observed_at: string;
   generation: string | null;
   active: boolean;
+  operation_id: string | null;
   conflict_at: string | null;
   issue:
     | 'PROVIDER_UNAVAILABLE'
@@ -81,8 +82,12 @@ export interface ReviewWatcher {
     | 'REVIEW_DISPATCH_ERROR'
     | null;
 }
-export type ReviewWatcherObservation = Omit<ReviewWatcher, 'conflict_at' | 'active' | 'issue'> & {
+export type ReviewWatcherObservation = Omit<
+  ReviewWatcher,
+  'conflict_at' | 'active' | 'issue' | 'operation_id'
+> & {
   active?: boolean;
+  operation_id?: string | null;
   issue?: ReviewWatcher['issue'];
 };
 export interface Ticket {

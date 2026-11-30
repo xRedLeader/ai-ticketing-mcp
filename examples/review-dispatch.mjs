@@ -781,7 +781,8 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     output(event, data);
   };
   let state = config.enabled === false ? 'disabled' : 'healthy';
-  const observation = (active) => ({
+  let lastOperationId;
+  const observation = (active, operationId) => ({
     project_id: config.projectId,
     source: 'standalone',
     instance_id: instanceId,
@@ -789,11 +790,13 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     authority: config.bindingReviews ? 'binding' : 'advisory',
     state,
     active,
+    operation_id: operationId,
     issue,
     generation: null,
     observed_at: new Date(now()).toISOString(),
   });
-  const observe = async (active) => app.storage.observeReviewWatcher?.(observation(active));
+  const observe = async (active, operationId) =>
+    app.storage.observeReviewWatcher?.(observation(active, operationId));
   const authorize = async () => {
     if (await app.storage.reviewDispatch?.(config.projectId))
       throw Object.assign(new Error('Shared review enrollment superseded this standalone watcher.'), {
@@ -834,6 +837,8 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
           },
           authorize,
           async review(request) {
+            const operationId = randomUUID();
+            lastOperationId = operationId;
             try {
               return await modelReview(
                 {
@@ -841,7 +846,9 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
                   apiKey,
                   async beforeReviewSend() {
                     await authorize();
-                    if (!(await app.beginReviewProvider(config.reviewerId, observation())))
+                    if (
+                      !(await app.beginReviewProvider(config.reviewerId, observation(undefined, operationId)))
+                    )
                       throw new ReviewLaunchError({
                         message: 'Another observed review call is active.',
                         code: 'REVIEW_WATCHER_BUSY',
@@ -857,7 +864,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
             } finally {
               try {
                 state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
-                await observe(false);
+                await observe(false, operationId);
               } catch {
                 report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
               }
@@ -880,7 +887,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
     await pulse;
     state = config.enabled === false ? 'disabled' : 'offline';
     try {
-      await observe(false);
+      await observe(false, lastOperationId);
     } catch {
       report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
     }

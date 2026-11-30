@@ -379,6 +379,11 @@ export class Application {
         'Only the selected agent reviewer can start this observed provider call.',
       );
       const enrollment = await tx.reviewDispatch?.(project.id);
+      ensure(
+        observation.operation_id,
+        'INVALID_INPUT',
+        'Provider admission requires a private operation token.',
+      );
       if (observation.authority === 'none' || observation.state !== 'healthy') return false;
       if (observation.source === 'standalone') {
         if (enrollment || this.bindingReviewGeneration !== undefined || project.policy !== 'independent')
@@ -417,6 +422,7 @@ export class Application {
       const saved = (await tx.reviewWatchers(project.id)).find((row) => row.source === observation.source);
       return (
         saved?.instance_id === observation.instance_id &&
+        saved.operation_id === observation.operation_id &&
         saved.state === 'healthy' &&
         saved.active &&
         !saved.conflict_at
@@ -551,6 +557,7 @@ export class Application {
           observed_at: this.timestamp(),
           generation: current.generation,
           active: observed?.active ?? false,
+          operation_id: observed?.operation_id ?? null,
         });
       }
       await this.event(tx, project, actor, 'project.dispatcher_disabled', project.id, {

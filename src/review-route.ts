@@ -41,6 +41,10 @@ export function nextReviewWatcher(
       ['binding', 'advisory', 'none'].includes(incoming.authority) &&
       ['healthy', 'offline', 'disabled', 'yielded'].includes(incoming.state) &&
       (incoming.active === undefined || typeof incoming.active === 'boolean') &&
+      (incoming.operation_id === undefined ||
+        incoming.operation_id === null ||
+        (typeof incoming.operation_id === 'string' && uuid.test(incoming.operation_id))) &&
+      (incoming.active !== true || incoming.state !== 'healthy' || !!incoming.operation_id) &&
       (incoming.issue === undefined ||
         incoming.issue === null ||
         [
@@ -62,16 +66,76 @@ export function nextReviewWatcher(
   const observation = {
     ...incoming,
     active: incoming.active ?? (previous?.instance_id === incoming.instance_id ? previous.active : false),
+    operation_id:
+      incoming.active === true
+        ? (incoming.operation_id ?? null)
+        : previous?.instance_id === incoming.instance_id
+          ? previous.operation_id
+          : null,
     issue: incoming.issue ?? null,
   };
   const now = Date.parse(incoming.observed_at);
   if (!previous) return { ...observation, conflict_at: null };
-  if (now < Date.parse(previous.observed_at)) return previous;
+  const sameOwner =
+    previous.instance_id === incoming.instance_id && previous.generation === incoming.generation;
+  const sameOperation = incoming.operation_id != null && incoming.operation_id === previous.operation_id;
+  const latestTime = now < Date.parse(previous.observed_at) ? previous.observed_at : incoming.observed_at;
+  // Completion follows the private call token; clock rollback cannot strand its owner.
+  if (sameOwner && sameOperation && incoming.active === false && incoming.state !== 'disabled')
+    return {
+      ...previous,
+      active: false,
+      state:
+        previous.state === 'disabled'
+          ? 'disabled'
+          : ['offline', 'yielded'].includes(incoming.state)
+            ? incoming.state
+            : previous.state,
+      observed_at: latestTime,
+    };
+  if (
+    incoming.source === 'shared' &&
+    incoming.state === 'disabled' &&
+    previous.instance_id === incoming.instance_id &&
+    (sameOperation || (sameOwner && previous.operation_id === null && incoming.operation_id == null))
+  )
+    return {
+      ...previous,
+      state: 'disabled',
+      authority: 'none',
+      generation: previous.active ? previous.generation : incoming.generation,
+      observed_at: latestTime,
+    };
+  if (incoming.active === false && incoming.operation_id != null && (!sameOperation || !sameOwner))
+    return previous;
+  if (previous.active) {
+    if (!sameOwner)
+      return { ...previous, conflict_at: incoming.state === 'healthy' ? latestTime : previous.conflict_at };
+    if (incoming.active !== undefined) return previous;
+  }
+  const admission =
+    incoming.active === true &&
+    !previous.active &&
+    incoming.operation_id != null &&
+    incoming.operation_id !== previous.operation_id;
+  if (incoming.active === true && !admission) return previous;
+  if (
+    now < Date.parse(previous.observed_at) &&
+    !(
+      admission &&
+      (sameOwner ||
+        previous.state === 'offline' ||
+        previous.state === 'yielded' ||
+        (previous.state === 'disabled' && previous.generation !== incoming.generation))
+    )
+  )
+    return previous;
   if (incoming.source === 'shared' && incoming.state === 'disabled')
     return {
       ...observation,
       instance_id: previous.instance_id,
       active: previous.active,
+      operation_id: previous.operation_id,
       conflict_at: previous.conflict_at,
     };
   if (
@@ -84,6 +148,7 @@ export function nextReviewWatcher(
     };
   return {
     ...observation,
+    observed_at: admission ? latestTime : incoming.observed_at,
     state:
       incoming.source === 'shared' &&
       previous.state === 'disabled' &&

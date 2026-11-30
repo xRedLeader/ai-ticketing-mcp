@@ -95,9 +95,11 @@ async function setup(t: TestContext, bindingReviews = true) {
     };
   };
   const events: { event: string; code?: string }[] = [];
+  let observerClockOffset = 0;
   const dependencies = {
     createRuntime,
     invokeCodex,
+    now: () => Date.now() + observerClockOffset,
     report: (event: string, data: { code?: string }) => events.push({ event, ...data }),
   };
   const readRoute = async () =>
@@ -113,6 +115,9 @@ async function setup(t: TestContext, bindingReviews = true) {
     events,
     readRoute,
     launches: () => launches,
+    shiftClock: (milliseconds: number) => {
+      observerClockOffset += milliseconds;
+    },
     logins: () => logins,
     onReview(callback: typeof duringReview) {
       duringReview = callback;
@@ -189,6 +194,45 @@ it('explicit standalone disabled is observable without sign-in or provider calls
   assert.equal((await s.readRoute()).health, 'disabled');
   assert.equal((await s.readRoute()).authority, 'none');
   assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'in_review');
+});
+
+it('standalone completion and shutdown release the exact operation after a clock rollback', async (t) => {
+  const s = await setup(t);
+  let operationId: string | null = null;
+  s.onReview(async () => {
+    const active = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+    assert.equal(active.active, true);
+    assert.ok(active.operation_id);
+    operationId = active.operation_id;
+    s.shiftClock(-1_000);
+  });
+  await s.run();
+  const finished = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+  assert.equal(finished.operation_id, operationId);
+  assert.equal(finished.active, false);
+  assert.equal(finished.state, 'offline');
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
+});
+
+it('shared host completion and shutdown release the exact operation after a clock rollback', async (t) => {
+  const s = await setup(t);
+  await s.enroll();
+  const host = await s.host();
+  let operationId: string | null = null;
+  s.onReview(async () => {
+    const active = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+    assert.equal(active.active, true);
+    assert.ok(active.operation_id);
+    operationId = active.operation_id;
+    s.shiftClock(-1_000);
+  });
+  await host.runOnce();
+  await host.close();
+  const finished = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+  assert.equal(finished.operation_id, operationId);
+  assert.equal(finished.active, false);
+  assert.equal(finished.state, 'offline');
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
 });
 
 it('human policy rejects a legacy standalone advisory launcher and automatic rejection', async (t) => {
