@@ -102,6 +102,12 @@ it('counts an advisory handoff, failed attempt and restart against the exact per
     assert.equal(row.reported_usage.cached_input_tokens.unknown_invocations, 1);
     assert.equal(row.usage_complete_for_observed_invocations, false);
     assert.equal(row.recorded.length, 0);
+    assert.equal(row.accepted_revision, false);
+    assert.equal(
+      buildReviewScorecard(ledgerObservations(ledger), sqliteReviewOutcomes(database)).rows[0]!
+        .accepted_revision,
+      false,
+    );
     assert.equal(row.recommendation_without_persisted_review, true);
     assert.equal(row.interventions.manual_launches_observed, 1);
     assert.equal(row.interventions.total, null);
@@ -150,6 +156,21 @@ it('counts an advisory handoff, failed attempt and restart against the exact per
     const captured = (await analyzeProfile(recorder.runDirectory, { reviewOutcomes: true })).review_outcomes!;
     assert.equal(captured.find((entry) => entry.kind === 'review')?.id, persisted.review.id);
     assert.equal(buildReviewScorecard(ledgerObservations(ledger), captured).rows[0]!.accepted_revision, true);
+    const authoritative = sqliteReviewOutcomes(database);
+    const sparse = authoritative.filter((entry) => entry.kind !== 'review');
+    const partial = buildReviewScorecard(ledgerObservations(ledger), sparse).rows[0]!;
+    assert.equal(partial.accepted_revision, null);
+    assert.equal(partial.persisted_review_absence_verified, false);
+    assert.equal(
+      buildReviewScorecard(ledgerObservations(ledger), sparse, { stateComplete: true }).rows[0]!
+        .accepted_revision,
+      false,
+    );
+    assert.equal(
+      buildReviewScorecard(ledgerObservations(ledger), authoritative, { stateComplete: true }).rows[0]!
+        .accepted_revision,
+      true,
+    );
     // A human actor alone does not establish that an operator accepted the recommendation.
     report = buildReviewScorecard(ledgerObservations(ledger), sqliteReviewOutcomes(database), {
       stateComplete: true,

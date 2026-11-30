@@ -235,8 +235,13 @@ export function buildReviewScorecard(
         !ambiguousTicket &&
         ticket.requirements_revision === latestRequirements &&
         ticket.requirements_revision === identity.requirements_revision
-          ? ticket.approved_submission_id === identity.submission_id &&
-            recorded.some((row) => row.decision === 'approve')
+          ? ticket.approved_submission_id !== identity.submission_id
+            ? false
+            : recorded.some((row) => row.decision === 'approve')
+              ? true
+              : stateComplete
+                ? false
+                : null
           : null,
       recommendation_without_persisted_review: recommendations.length > 0 && recorded.length === 0,
       persisted_review_absence_verified: stateComplete,
