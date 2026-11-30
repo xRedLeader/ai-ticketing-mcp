@@ -10,6 +10,6 @@ RUN npm install --prefix /opt/reviewer --omit=dev @openai/codex@0.172.0 \
     && mkdir -p /home/node/.codex /var/lib/ticketing-review \
     && chown node:node /home/node/.codex /var/lib/ticketing-review \
     && chmod 700 /home/node/.codex /var/lib/ticketing-review
-COPY examples/codex-review.mjs examples/review-dispatch.mjs examples/review-dispatch-host.mjs examples/review-packet.mjs examples/scoped-review-tool.mjs examples/review-decision.schema.json /app/examples/
+COPY examples/codex-review.mjs examples/review-dispatch.mjs examples/review-dispatch-host.mjs examples/review-packet.mjs examples/scoped-review-tool.mjs examples/review-observations.mjs examples/review-decision.schema.json /app/examples/
 COPY deploy/shared-edge/start-reviewer.sh /app/start-reviewer.sh
 USER node
