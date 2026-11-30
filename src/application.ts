@@ -55,7 +55,12 @@ import {
   type WakeRegistration,
   validateGitHubConfiguration,
 } from './contracts.js';
-import { resultSchemas, githubEvidenceSchema, executionResumeSchema } from './result-schemas.js';
+import {
+  resultSchemas,
+  githubEvidenceSchema,
+  executionResumeSchema,
+  historicalReviewDispatchSchema,
+} from './result-schemas.js';
 import { inspectMemory } from './memory.js';
 import { effectiveReviewRoute } from './review-route.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
@@ -894,6 +899,27 @@ export class Application {
         }
         try {
           let stored = previous.result;
+          if (
+            ['project_create', 'project_update', 'project_dispatcher_register'].includes(operation) &&
+            stored &&
+            typeof stored === 'object' &&
+            'review_dispatch' in stored
+          ) {
+            const historical = historicalReviewDispatchSchema.safeParse(stored.review_dispatch);
+            if (historical.success)
+              stored = {
+                ...stored,
+                review_dispatch: {
+                  ...historical.data,
+                  authority: 'binding',
+                  trigger: 'submission',
+                  provider: 'openai',
+                  evidence_scope: 'submission_and_project_evidence',
+                  backlog: 'include_pending',
+                  after_event_seq: 0,
+                },
+              };
+          }
           if (
             (operation === 'work_claim' || operation === 'spike_claim') &&
             stored &&

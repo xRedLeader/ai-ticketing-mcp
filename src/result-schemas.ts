@@ -264,6 +264,15 @@ const projectSummary = project.omit({
   event_seq: true,
   created_at: true,
 });
+export const historicalReviewDispatchSchema = z
+  .object({
+    mode: z.literal('automatic'),
+    target: z.string(),
+    heartbeat_at: timestamp.nullable(),
+    issue: z.string().nullable(),
+    stale: z.boolean(),
+  })
+  .strict();
 const reviewDispatch = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('manual') }).strict(),
   z

@@ -1,10 +1,11 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { createApplication } from '../application.js';
 import { createMcpServer } from '../mcp.js';
+import { schemas } from '../schemas.js';
 import { fixture, hasCode, type ContractAdapters } from './contracts.js';
 
 const consent = {
@@ -27,6 +28,108 @@ export function registerReviewConsentContractTests(name: string, factory: () => 
       await a.dispose?.();
     }
   }
+  it(`${name}: replays exact historical automatic project receipts without rewriting state or accepting incomplete consent`, () =>
+    check(async (f) => {
+      await f.call(f.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
+      await f.call(f.admin.id, 'project_update', {
+        expected_revision: f.project.revision,
+        reviewer_actor_id: f.other.id,
+      });
+      const current = (await f.storage.get('projects', f.project.id))!;
+      for (const operation of ['project_create', 'project_update', 'project_dispatcher_register'] as const) {
+        const request = {
+          ...(operation === 'project_create'
+            ? {
+                key: 'L' + randomUUID().replaceAll('-', '').slice(0, 8).toUpperCase(),
+                name: 'Historical automatic project',
+                reviewer_actor_id: f.other.id,
+              }
+            : { project_id: f.project.id }),
+          ...(operation === 'project_update' ? { expected_revision: current.revision } : {}),
+          review_dispatch: 'automatic',
+          dispatch_target: 'historical',
+          idempotency_key: randomUUID(),
+        };
+        const parsed = schemas[operation].parse(request);
+        const scope = operation === 'project_create' ? 'catalog' : f.project.id;
+        const idFor = (actorId: string) =>
+          createHash('sha256')
+            .update(JSON.stringify([actorId, scope, operation, request.idempotency_key]))
+            .digest('hex');
+        const oldDispatch = {
+          mode: 'automatic',
+          target: 'historical',
+          heartbeat_at: operation === 'project_create' ? null : '2026-01-01T00:00:00.000Z',
+          issue: operation === 'project_dispatcher_register' ? 'PROVIDER_UNAVAILABLE' : null,
+          stale: operation !== 'project_create',
+        };
+        const oldResult =
+          operation === 'project_dispatcher_register'
+            ? { project_id: f.project.id, review_dispatch: oldDispatch }
+            : {
+                id: current.id,
+                key: current.key,
+                name: 'Historical result',
+                policy: 'independent',
+                revision: 42,
+                reviewer_actor_id: f.other.id,
+                review_dispatch: oldDispatch,
+              };
+        const expected = {
+          ...oldResult,
+          review_dispatch: {
+            ...oldDispatch,
+            authority: 'binding',
+            trigger: 'submission',
+            provider: 'openai',
+            evidence_scope: 'submission_and_project_evidence',
+            backlog: 'include_pending',
+            after_event_seq: 0,
+          },
+        };
+        const receipt = {
+          id: idFor(f.admin.id),
+          project_id: scope === 'catalog' ? null : f.project.id,
+          actor_id: f.admin.id,
+          operation,
+          // These historical request fields are all scalar; use the canonical sorted-key order.
+          input_hash: createHash('sha256')
+            .update(JSON.stringify(parsed, Object.keys(parsed).sort()))
+            .digest('hex'),
+          result: oldResult,
+          created_at: f.clock.now.toISOString(),
+        };
+        await f.storage.transaction(scope, (tx) => tx.put('receipts', receipt));
+        assert.deepEqual(await f.app.execute(f.admin.id, operation, request), expected);
+        assert.deepEqual(await f.app.execute(f.admin.id, operation, request), expected);
+        assert.deepEqual(await f.storage.get('receipts', receipt.id), receipt);
+        assert.deepEqual(await f.storage.get('projects', current.id), current);
+        assert.equal(await f.storage.reviewDispatch!(current.id), null);
+        await assert.rejects(
+          f.app.execute(f.admin.id, operation, { ...request, dispatch_target: 'changed' }),
+          hasCode('IDEMPOTENCY_CONFLICT'),
+        );
+        await assert.rejects(
+          f.app.execute(f.admin.id, operation, { ...request, idempotency_key: randomUUID() }),
+          hasCode('REVIEW_CONSENT_REQUIRED'),
+        );
+        await f.storage.transaction(scope, (tx) =>
+          tx.put('receipts', { ...receipt, id: idFor(f.worker.id), actor_id: f.worker.id }),
+        );
+        await assert.rejects(f.app.execute(f.worker.id, operation, request), hasCode('FORBIDDEN'));
+        for (const corrupt of [
+          { ...oldDispatch, authority: 'binding' },
+          { ...expected.review_dispatch, after_event_seq: 'corrupt' },
+          { ...oldDispatch, unexpected: true },
+          { ...oldDispatch, stale: undefined },
+        ]) {
+          await f.storage.transaction(scope, (tx) =>
+            tx.put('receipts', { ...receipt, result: { ...oldResult, review_dispatch: corrupt } }),
+          );
+          await assert.rejects(f.app.execute(f.admin.id, operation, request), hasCode('RECEIPT_UNAVAILABLE'));
+        }
+      }
+    }));
   it(`${name}: MCP round-trips explicit authority, provider, evidence, trigger and human sign-off`, () =>
     check(async (f) => {
       const server = createMcpServer(
