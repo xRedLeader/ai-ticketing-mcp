@@ -1,6 +1,9 @@
 ARG RELEASE=local
 FROM ai-ticketing:${RELEASE}
 USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 RUN npm install --prefix /opt/reviewer --omit=dev @openai/codex@0.172.0 \
     && binary="$(find /opt/reviewer/node_modules/@openai -type f -path '*/vendor/*/bin/codex' -print -quit)" \
     && test -x "$binary" && ln -s "$binary" /usr/local/bin/codex && codex --version \
