@@ -393,7 +393,14 @@ export class Application {
       const now = this.now().getTime();
       // A stale heartbeat cannot prove an in-flight provider call has stopped.
       if (
-        watchers.some((row) => row.active || (row.conflict_at && Date.parse(row.conflict_at) > now - 60_000))
+        watchers.some(
+          (row) =>
+            row.active ||
+            (row.source === 'shared' &&
+              row.generation === observation.generation &&
+              row.state === 'disabled') ||
+            (row.conflict_at && Date.parse(row.conflict_at) > now - 60_000),
+        )
       )
         return false;
       await tx.setReviewWatcher({
@@ -403,7 +410,12 @@ export class Application {
         active: true,
       });
       const saved = (await tx.reviewWatchers(project.id)).find((row) => row.source === observation.source);
-      return saved?.instance_id === observation.instance_id && saved.active && !saved.conflict_at;
+      return (
+        saved?.instance_id === observation.instance_id &&
+        saved.state === 'healthy' &&
+        saved.active &&
+        !saved.conflict_at
+      );
     });
   }
   private reviewConsent(input: any) {
