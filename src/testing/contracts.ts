@@ -3,6 +3,7 @@ export { registerReviewDispatchStorageContractTests } from './review-dispatch-st
 export { registerReviewConsentContractTests } from './review-consent-contracts.js';
 export { registerReviewRouteContractTests } from './review-route-contracts.js';
 export { registerReviewProgressContractTests } from './review-progress-contracts.js';
+export { registerReviewReadinessContractTests } from './review-readiness-contracts.js';
 export { registerWakeContractTests } from './wake-contracts.js';
 export { registerHandoffContractTests } from './handoff-contracts.js';
 export { registerIdeaContractTests } from './idea-contracts.js';

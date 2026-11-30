@@ -283,6 +283,7 @@ export const schemas = {
     .refine(reviewRouteConsistent, {
       message: 'Route fields require review_dispatch automatic and dispatch_target.',
     }),
+  project_dispatcher_status: z.object({ ...project }).strict(),
   project_dispatcher_register: z
     .object({
       ...project,
@@ -578,6 +579,7 @@ export const readOperations = new Set<Operation>([
   'project_list',
   'project_get',
   'project_dispatcher_preview',
+  'project_dispatcher_status',
   'ticket_get',
   'ticket_history',
   'ticket_list',
@@ -632,6 +634,8 @@ export const descriptions: Record<Operation, string> = {
     'Update project policy/verifier with revision protection. To change an automatic route, preview its proposed policy/reviewer and explicit consent first. Human sign-off permits advisory automation only. Project admin required.',
   project_dispatcher_register:
     'Project admin only. Apply an explicit advisory or binding OpenAI route using project_dispatcher_preview first. Choose future_only or include_pending. Advisory never approves or rejects. Manual revokes the route, but cannot recall evidence already sent. Reuse the idempotency key for an identical retry.',
+  project_dispatcher_status:
+    'Discover usable shared review targets (project admins only) and read generation-bound host readiness, recovery action and allowed relative evidence destination. Checks send no evidence to a provider. Enroll with preview/register, then wait for current host acknowledgement.',
   project_dispatcher_preview:
     'Preview pending submission count and provider/evidence consent before automatic review. Project admin only; omit project_id for a new project (zero pending, system admin required). Supply the proposed policy/reviewer when changing them. Pass the returned preview_token to create/update/register. Already-sent evidence cannot be recalled.',
   member_set:

@@ -82,6 +82,31 @@ export interface ReviewWatcher {
     | 'REVIEW_DISPATCH_ERROR'
     | null;
 }
+export interface ReviewHostTarget {
+  target: string;
+  reviewer_id: string;
+  instance_id: string;
+  scope: string;
+  provision_workspaces: boolean;
+  state: 'online' | 'offline';
+  observed_at: string;
+}
+export interface ReviewTargetCheck {
+  project_id: string;
+  target: string;
+  generation: string | null;
+  instance_id: string;
+  scope: string;
+  checked_at: string;
+  issue:
+    | 'REVIEWER_MISMATCH'
+    | 'REVIEWER_NOT_AUTHORIZED'
+    | 'PROJECT_NOT_INDEPENDENT'
+    | 'WORKSPACE_UNAVAILABLE'
+    | 'EVIDENCE_UNAVAILABLE'
+    | 'REVIEW_DISPATCH_ERROR'
+    | null;
+}
 export type ReviewWatcherObservation = Omit<
   ReviewWatcher,
   'conflict_at' | 'active' | 'issue' | 'operation_id'
@@ -742,6 +767,8 @@ export interface Query<T> {
 }
 export interface Reader {
   reviewProgress?(projectId: string, ticketId: string): Promise<ReviewProgressRecord | null>;
+  reviewTargets?(): Promise<ReviewHostTarget[]>;
+  reviewTargetChecks?(projectId: string): Promise<ReviewTargetCheck[]>;
   reviewWatchers?(projectId: string): Promise<ReviewWatcher[]>;
   pendingReviewCount?(projectId: string): Promise<number>;
   reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
@@ -777,6 +804,8 @@ export interface Reader {
 }
 export interface Transaction extends Reader {
   setReviewProgress?(progress: ReviewProgressRecord): Promise<void>;
+  setReviewTarget?(target: ReviewHostTarget): Promise<void>;
+  setReviewTargetCheck?(check: ReviewTargetCheck): Promise<void>;
   setReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** null/null disables; an unchanged association preserves generation and health. */
   setReviewDispatch?(
@@ -804,6 +833,8 @@ export interface Transaction extends Reader {
 export interface StorageAdapter extends Reader {
   /** False when the observed submission, route or attempt has already been replaced. */
   observeReviewProgress?(observation: ReviewProgressObservation): Promise<boolean>;
+  publishReviewTarget?(target: ReviewHostTarget): Promise<void>;
+  recordReviewTargetCheck?(check: ReviewTargetCheck): Promise<void>;
   observeReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** False when enrollment changed or was disabled before this host update. */
   heartbeatReviewDispatch?(

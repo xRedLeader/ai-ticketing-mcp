@@ -25,12 +25,15 @@ import {
   type ReviewWatcherObservation,
   type ReviewProgressRecord,
   type ReviewProgressObservation,
+  type ReviewHostTarget,
+  type ReviewTargetCheck,
 } from '../contracts.js';
 import { observeReviewProgress as persistReviewProgress, reviewProgressColumns } from '../review-progress.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
 import { milestoneProgress, milestoneProgressSql } from './milestones.js';
 import { nextReviewWatcher } from '../review-route.js';
+import { validateReviewTarget, validateReviewTargetCheck } from '../review-readiness.js';
 
 const knowledgeColumns = [
   'id',
@@ -441,6 +444,48 @@ function repository(db: Executor): Transaction {
         reviewProgressColumns.map((name) => progress[name]),
       );
     },
+    async reviewTargets() {
+      return (await db.query('SELECT * FROM review_host_targets ORDER BY target LIMIT 101')).rows.map(
+        decode,
+      ) as unknown as ReviewHostTarget[];
+    },
+    async reviewTargetChecks(projectId) {
+      return (
+        await db.query('SELECT * FROM review_target_checks WHERE project_id=$1 ORDER BY target LIMIT 101', [
+          projectId,
+        ])
+      ).rows.map(decode) as unknown as ReviewTargetCheck[];
+    },
+    async setReviewTarget(target) {
+      validateReviewTarget(target);
+      await db.query(
+        "INSERT INTO review_host_targets(target,reviewer_id,instance_id,scope,provision_workspaces,state,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(target) DO UPDATE SET reviewer_id=excluded.reviewer_id,instance_id=excluded.instance_id,scope=excluded.scope,provision_workspaces=excluded.provision_workspaces,state=excluded.state,observed_at=excluded.observed_at WHERE excluded.observed_at>=review_host_targets.observed_at AND (excluded.state='online' OR excluded.instance_id=review_host_targets.instance_id)",
+        [
+          target.target,
+          target.reviewer_id,
+          target.instance_id,
+          target.scope,
+          target.provision_workspaces,
+          target.state,
+          target.observed_at,
+        ],
+      );
+    },
+    async setReviewTargetCheck(check) {
+      validateReviewTargetCheck(check);
+      await db.query(
+        "INSERT INTO review_target_checks(project_id,target,generation,instance_id,scope,checked_at,issue) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE EXISTS(SELECT 1 FROM review_host_targets WHERE target=$2 AND instance_id=$4 AND scope=$5 AND state='online') AND (($3::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=$1 AND target=$2)) OR EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=$1 AND generation=$3 AND target=$2)) ON CONFLICT(project_id,target) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,scope=excluded.scope,checked_at=excluded.checked_at,issue=excluded.issue WHERE excluded.checked_at>=review_target_checks.checked_at",
+        [
+          check.project_id,
+          check.target,
+          check.generation,
+          check.instance_id,
+          check.scope,
+          check.checked_at,
+          check.issue,
+        ],
+      );
+    },
     async reviewWatchers(projectId) {
       return (
         await db.query('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
@@ -803,6 +848,18 @@ export class PostgresStorage implements StorageAdapter {
   observeReviewProgress(observation: ReviewProgressObservation) {
     return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
   }
+  reviewTargets() {
+    return this.reader.reviewTargets!();
+  }
+  reviewTargetChecks(projectId: string) {
+    return this.reader.reviewTargetChecks!(projectId);
+  }
+  publishReviewTarget(target: ReviewHostTarget) {
+    return this.transaction('catalog', async (tx) => tx.setReviewTarget!(target));
+  }
+  recordReviewTargetCheck(check: ReviewTargetCheck) {
+    return this.transaction(check.project_id, async (tx) => tx.setReviewTargetCheck!(check));
+  }
   reviewWatchers(projectId: string) {
     return this.reader.reviewWatchers!(projectId);
   }
@@ -926,6 +983,8 @@ export class PostgresStorage implements StorageAdapter {
         pendingReviewCount,
         reviewWatchers,
         reviewProgress,
+        reviewTargets,
+        reviewTargetChecks,
       } = repository(client);
       const reader = {
         get,
@@ -939,6 +998,8 @@ export class PostgresStorage implements StorageAdapter {
         pendingReviewCount,
         reviewWatchers,
         reviewProgress,
+        reviewTargets,
+        reviewTargetChecks,
       };
       snapshotClients.set(reader, { pool: this.pool, client });
       let result: T;

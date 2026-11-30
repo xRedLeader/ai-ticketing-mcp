@@ -64,6 +64,7 @@ import {
 import { inspectMemory } from './memory.js';
 import { effectiveReviewRoute } from './review-route.js';
 import { reviewProgressView } from './review-progress.js';
+import { eligibleReviewTargets, reviewReadiness } from './review-readiness.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
 import { serializeSuccessEnvelope } from './envelope.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
@@ -5260,6 +5261,22 @@ export class Application {
     bindContext = false,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (operation === 'project_dispatcher_status')
+      return this.storage.readSnapshot(async (reader) => {
+        const actor = await this.actor(actorId, reader);
+        const project = await this.access(reader, actor, input.project_id);
+        const member = await reader.get('members', `${project.id}:${actor.id}`);
+        const admin = actor.system_admin || member?.role === 'admin';
+        const enrollment = (await reader.reviewDispatch?.(project.id)) ?? null;
+        const targets = (await reader.reviewTargets?.()) ?? [];
+        const checks = (await reader.reviewTargetChecks?.(project.id)) ?? [];
+        const now = this.now().getTime();
+        return {
+          project_id: project.id,
+          readiness: reviewReadiness(project, enrollment, targets, checks, now, admin),
+          targets: admin ? eligibleReviewTargets(project, targets, checks, now) : [],
+        };
+      });
     if (operation === 'project_get')
       return this.storage.readSnapshot(async (reader) => {
         const actor = await this.actor(actorId, reader);

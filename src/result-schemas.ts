@@ -839,6 +839,36 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
   project_create: projectReceipt,
   project_update: projectReceipt,
   project_dispatcher_register: z.object({ project_id: id, review_dispatch: reviewDispatch }),
+  project_dispatcher_status: z.object({
+    project_id: id,
+    readiness: z
+      .object({
+        status: z.enum(['manual', 'pending', 'blocked', 'ready']),
+        reason: z.string(),
+        observed_at: timestamp.nullable(),
+        action: z.enum([
+          'supply_evidence',
+          'wait_for_host_ack',
+          'contact_operator',
+          'configure_review_route',
+          'contact_project_admin',
+        ]),
+        evidence_destination: z.literal('.review-evidence/').optional(),
+      })
+      .strict(),
+    targets: z
+      .array(
+        z
+          .object({
+            target: z.string(),
+            reviewer_actor_id: id,
+            observed_at: timestamp,
+            authorities: z.array(z.enum(['advisory', 'binding'])),
+          })
+          .strict(),
+      )
+      .max(100),
+  }),
   project_dispatcher_preview: z.object({
     project_id: id.nullable(),
     reviewer_actor_id: id,

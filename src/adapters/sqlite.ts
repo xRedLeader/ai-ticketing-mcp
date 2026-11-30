@@ -28,12 +28,15 @@ import {
   type ReviewWatcherObservation,
   type ReviewProgressRecord,
   type ReviewProgressObservation,
+  type ReviewHostTarget,
+  type ReviewTargetCheck,
 } from '../contracts.js';
 import { observeReviewProgress as persistReviewProgress, reviewProgressColumns } from '../review-progress.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
 import { milestoneProgress, milestoneProgressSql } from './milestones.js';
 import { nextReviewWatcher } from '../review-route.js';
+import { validateReviewTarget, validateReviewTargetCheck } from '../review-readiness.js';
 
 const knowledgeColumns = [
   'id',
@@ -458,6 +461,58 @@ function repository(db: DatabaseSync): Transaction {
           .map((name) => `${name}=excluded.${name}`)
           .join(',')}`,
       ).run(...reviewProgressColumns.map((name) => progress[name]));
+    },
+    async reviewTargets() {
+      return db
+        .prepare('SELECT * FROM review_host_targets ORDER BY target LIMIT 101')
+        .all()
+        .map((row) => ({
+          ...decode(row),
+          provision_workspaces: row.provision_workspaces === 1,
+        })) as unknown as ReviewHostTarget[];
+    },
+    async reviewTargetChecks(projectId) {
+      return db
+        .prepare('SELECT * FROM review_target_checks WHERE project_id=? ORDER BY target LIMIT 101')
+        .all(projectId)
+        .map(decode) as unknown as ReviewTargetCheck[];
+    },
+    async setReviewTarget(target) {
+      validateReviewTarget(target);
+      db.prepare(
+        "INSERT INTO review_host_targets(target,reviewer_id,instance_id,scope,provision_workspaces,state,observed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(target) DO UPDATE SET reviewer_id=excluded.reviewer_id,instance_id=excluded.instance_id,scope=excluded.scope,provision_workspaces=excluded.provision_workspaces,state=excluded.state,observed_at=excluded.observed_at WHERE excluded.observed_at>=review_host_targets.observed_at AND (excluded.state='online' OR excluded.instance_id=review_host_targets.instance_id)",
+      ).run(
+        target.target,
+        target.reviewer_id,
+        target.instance_id,
+        target.scope,
+        Number(target.provision_workspaces),
+        target.state,
+        target.observed_at,
+      );
+    },
+    async setReviewTargetCheck(check) {
+      validateReviewTargetCheck(check);
+      db.prepare(
+        "INSERT INTO review_target_checks(project_id,target,generation,instance_id,scope,checked_at,issue) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM review_host_targets WHERE target=? AND instance_id=? AND scope=? AND state='online') AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=? AND target=?)) OR EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=? AND generation=? AND target=?)) ON CONFLICT(project_id,target) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,scope=excluded.scope,checked_at=excluded.checked_at,issue=excluded.issue WHERE excluded.checked_at>=review_target_checks.checked_at",
+      ).run(
+        check.project_id,
+        check.target,
+        check.generation,
+        check.instance_id,
+        check.scope,
+        check.checked_at,
+        check.issue,
+        check.target,
+        check.instance_id,
+        check.scope,
+        check.generation,
+        check.project_id,
+        check.target,
+        check.project_id,
+        check.generation,
+        check.target,
+      );
     },
     async reviewWatchers(projectId) {
       return db
@@ -900,6 +955,20 @@ class SqliteStorage extends Handle implements StorageAdapter {
   observeReviewProgress(observation: ReviewProgressObservation) {
     return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
   }
+  reviewTargets() {
+    this.open();
+    return repository(this.db).reviewTargets!();
+  }
+  reviewTargetChecks(projectId: string) {
+    this.open();
+    return repository(this.db).reviewTargetChecks!(projectId);
+  }
+  publishReviewTarget(target: ReviewHostTarget) {
+    return this.transaction('catalog', async (tx) => tx.setReviewTarget!(target));
+  }
+  recordReviewTargetCheck(check: ReviewTargetCheck) {
+    return this.transaction(check.project_id, async (tx) => tx.setReviewTargetCheck!(check));
+  }
   reviewWatchers(projectId: string) {
     this.open();
     return repository(this.db).reviewWatchers!(projectId);
@@ -1020,6 +1089,8 @@ class SqliteStorage extends Handle implements StorageAdapter {
           pendingReviewCount,
           reviewWatchers,
           reviewProgress,
+          reviewTargets,
+          reviewTargetChecks,
         } = repository(db);
         const reader = {
           get,
@@ -1033,6 +1104,8 @@ class SqliteStorage extends Handle implements StorageAdapter {
           pendingReviewCount,
           reviewWatchers,
           reviewProgress,
+          reviewTargets,
+          reviewTargetChecks,
         };
         snapshotConnections.set(reader, { shared: this.shared, db });
         let result: T;
