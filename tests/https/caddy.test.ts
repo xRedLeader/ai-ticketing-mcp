@@ -6,6 +6,7 @@ import { mkdtemp, readFile, readdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createServer, type Server } from 'node:http';
+import { get as httpsGet } from 'node:https';
 import { randomUUID, X509Certificate } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { generateKeyPair, exportJWK, SignJWT } from 'jose';
@@ -192,16 +193,25 @@ it(
         new X509Certificate(await readFile(join(directory, 'restarted-root.crt'))).fingerprint256,
         caFingerprint,
       );
-      const smoke = await exec(
-        process.execPath,
-        [
-          '--input-type=module',
-          '-e',
-          'const r = await fetch(process.env.HTTPS_SMOKE_URL); if (!r.ok) throw new Error("Restart readiness failed");',
-        ],
-        { env: { ...env, HTTPS_SMOKE_URL: `${base}/readyz` }, windowsHide: true, timeout: 10000 },
-      );
-      assert.equal(smoke.stdout, '');
+      // Docker may allocate a different host port on restart, before Caddy finishes starting.
+      const restartedPort = Number((await docker('port', name, '443/tcp')).split(':').at(-1));
+      const endpoint = `https://localhost:${restartedPort}/readyz`;
+      const ca = await readFile(caFile);
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const status = await new Promise((done, reject) => {
+            httpsGet(endpoint, { ca, signal: AbortSignal.timeout(2000) }, (response) => {
+              response.resume();
+              done(response.statusCode);
+            }).on('error', reject);
+          });
+          assert.equal(status, 200);
+          break;
+        } catch (error) {
+          if (attempt >= 39 || (error as NodeJS.ErrnoException).code !== 'ECONNREFUSED') throw error;
+          await delay(200);
+        }
+      }
       await recorder.close();
       const capture = (
         await Promise.all(
