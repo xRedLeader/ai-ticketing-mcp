@@ -58,6 +58,8 @@ See the [controlled SQLite upgrade procedure](controlled-sqlite-upgrades.md) for
 
 ## Automatic local independent review
 
+Use [shared review onboarding](shared-review-onboarding.md) for target discovery, generation-bound readiness, managed project directories and role-specific recovery through MCP.
+
 ### Enroll projects on a shared review host
 
 Run one `ai-ticketing-review-host` service against the same ticket database as the MCP. An administrator can then enroll projects through MCP while the service is running. The host discovers enrolled projects and checks their existing `in_review` queues on each pass. Each eligible review uses the assigned verifier's identity and the host account's signed-in Codex allowance.

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, opendir, readFile, realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { checkCodex, ReviewLaunchError } from './codex-review.mjs';
 import { modelReview, openLedger, scanReviews } from './review-dispatch.mjs';
 
@@ -86,6 +87,8 @@ async function hostConfig(input, dependencies) {
           throw new Error('Each target requires an absolute operator-owned workspaceRoot.');
         if (typeof target.reviewerId !== 'string' || !uuid.test(target.reviewerId))
           throw new Error('Each target requires an assigned reviewerId UUID.');
+        if (target.provisionWorkspaces !== undefined && typeof target.provisionWorkspaces !== 'boolean')
+          throw new Error('provisionWorkspaces must be boolean.');
         const workspaceRoot = await realpath(target.workspaceRoot);
         if (!(await stat(workspaceRoot)).isDirectory()) throw new Error('workspaceRoot must be a directory.');
         for (const path of [
@@ -100,7 +103,14 @@ async function hostConfig(input, dependencies) {
               'Keep host configuration, executables, ticket database and dispatcher ledger outside target workspaces.',
             );
         }
-        return [alias, { workspaceRoot, reviewerId: target.reviewerId }];
+        return [
+          alias,
+          {
+            workspaceRoot,
+            reviewerId: target.reviewerId,
+            provisionWorkspaces: target.provisionWorkspaces === true,
+          },
+        ];
       }),
     ),
   );
@@ -109,7 +119,12 @@ async function hostConfig(input, dependencies) {
 }
 
 // Project keys reserve operator-provisioned directories; database values never supply a path.
-async function authorizedTarget(storage, config, enrollment) {
+async function authorizedTarget(
+  storage,
+  config,
+  enrollment,
+  { probe = false, provision = false, allowUnprovisioned = false } = {},
+) {
   const target = Object.hasOwn(config.targets, enrollment.target)
     ? config.targets[enrollment.target]
     : undefined;
@@ -136,15 +151,42 @@ async function authorizedTarget(storage, config, enrollment) {
   ]);
   if (actor?.kind !== 'agent' || !['admin', 'verifier'].includes(members[0]?.role))
     throw problem('REVIEWER_NOT_AUTHORIZED');
+  if ((await realpath(target.workspaceRoot).catch(() => null)) !== target.workspaceRoot)
+    throw problem('WORKSPACE_UNAVAILABLE');
   const workspace = join(target.workspaceRoot, project.key);
+  if (allowUnprovisioned && target.provisionWorkspaces) {
+    const absent = await lstat(workspace).then(
+      () => false,
+      (error) => error.code === 'ENOENT',
+    );
+    if (absent) {
+      await access(target.workspaceRoot, constants.W_OK).catch(() => {
+        throw problem('WORKSPACE_UNAVAILABLE');
+      });
+      return { workspace, evidenceRoot: join(workspace, '.review-evidence') };
+    }
+  }
+  if (provision && target.provisionWorkspaces)
+    await mkdir(workspace, { mode: 0o700 }).catch((error) => {
+      if (error.code !== 'EEXIST') throw problem('WORKSPACE_UNAVAILABLE');
+    });
   if ((await realpath(workspace).catch(() => null)) !== workspace || !(await stat(workspace)).isDirectory())
     throw problem('WORKSPACE_UNAVAILABLE');
   const evidenceRoot = join(workspace, '.review-evidence');
+  if (provision && target.provisionWorkspaces)
+    await mkdir(evidenceRoot, { mode: 0o700 }).catch((error) => {
+      if (error.code !== 'EEXIST') throw problem('EVIDENCE_UNAVAILABLE');
+    });
   if (
     (await realpath(evidenceRoot).catch(() => null)) !== evidenceRoot ||
     !(await stat(evidenceRoot)).isDirectory()
   )
     throw problem('EVIDENCE_UNAVAILABLE');
+  const evidenceDirectory = await opendir(evidenceRoot).catch(() => {
+    throw problem('EVIDENCE_UNAVAILABLE');
+  });
+  await evidenceDirectory.close();
+  if (probe) return { workspace, evidenceRoot };
   const current = await storage.reviewDispatch(project.id);
   if (
     !current ||
@@ -191,6 +233,74 @@ export async function createReviewHost(input, dependencies = {}) {
   }
   const now = dependencies.now ?? Date.now;
   const instanceId = randomUUID();
+  let publishedTargets = false;
+  const targetObservation = (alias, state = 'online') => {
+    const target = config.targets[alias];
+    return {
+      target: alias,
+      reviewer_id: target.reviewerId,
+      instance_id: instanceId,
+      scope: createHash('sha256').update(JSON.stringify(target)).digest('hex'),
+      provision_workspaces: target.provisionWorkspaces,
+      state,
+      observed_at: new Date(now()).toISOString(),
+    };
+  };
+  const preflight = async () => {
+    if (!catalog.storage.publishReviewTarget || !catalog.storage.recordReviewTargetCheck) return;
+    for (const alias of Object.keys(config.targets))
+      await catalog.storage.publishReviewTarget(targetObservation(alias));
+    publishedTargets = true;
+    for (let offset = 0; ; offset += 100) {
+      const projects = await catalog.storage.find('projects', { limit: 100, offset });
+      for (const project of projects) {
+        const enrollment = await catalog.storage.reviewDispatch(project.id);
+        for (const [alias, target] of Object.entries(config.targets)) {
+          if (!enrollment && (project.reviewer_actor_id !== target.reviewerId || project.policy === 'self'))
+            continue;
+          if (enrollment && enrollment.target !== alias) continue;
+          const proposed = enrollment ?? {
+            project_id: project.id,
+            reviewer_id: project.reviewer_actor_id,
+            target: alias,
+            authority: 'advisory',
+            provider: 'openai',
+            evidence_scope: 'submission_and_project_evidence',
+          };
+          let issue = null;
+          try {
+            await authorizedTarget(catalog.storage, config, proposed, {
+              probe: !enrollment,
+              provision: !!enrollment,
+              allowUnprovisioned: !enrollment,
+            });
+          } catch (error) {
+            if (error.code === 'REVIEW_DISPATCH_REVOKED') continue;
+            issue = [
+              'REVIEWER_MISMATCH',
+              'REVIEWER_NOT_AUTHORIZED',
+              'PROJECT_NOT_INDEPENDENT',
+              'WORKSPACE_UNAVAILABLE',
+              'EVIDENCE_UNAVAILABLE',
+            ].includes(error.code)
+              ? error.code
+              : 'REVIEW_DISPATCH_ERROR';
+          }
+          const advertised = targetObservation(alias);
+          await catalog.storage.recordReviewTargetCheck({
+            project_id: project.id,
+            target: alias,
+            generation: enrollment?.generation ?? null,
+            instance_id: instanceId,
+            scope: advertised.scope,
+            checked_at: new Date(now()).toISOString(),
+            issue,
+          });
+        }
+      }
+      if (projects.length < 100) break;
+    }
+  };
   const observed = new Map();
   const operations = new Map();
   const observation = (enrollment, state = 'healthy', active, operationId) => ({
@@ -211,6 +321,15 @@ export async function createReviewHost(input, dependencies = {}) {
   let active = false;
   let closed = false;
   return {
+    async preflight() {
+      if (closed || active) throw new Error('The review host is closed or already scanning.');
+      active = true;
+      try {
+        await preflight();
+      } finally {
+        active = false;
+      }
+    },
     async runOnce() {
       if (closed || active) throw new Error('The review host is closed or already scanning.');
       active = true;
@@ -242,6 +361,7 @@ export async function createReviewHost(input, dependencies = {}) {
         return pulse;
       };
       try {
+        await preflight();
         for (let cursor; ;) {
           const page = await catalog.storage.reviewDispatches(100, cursor);
           states.push(...page.map((enrollment) => ({ enrollment, issue: enrollment.issue })));
@@ -434,6 +554,9 @@ export async function createReviewHost(input, dependencies = {}) {
       if (active) throw new Error('Wait for the active scan before closing the review host.');
       if (!closed) {
         closed = true;
+        if (publishedTargets)
+          for (const alias of Object.keys(config.targets))
+            await catalog.storage.publishReviewTarget?.(targetObservation(alias, 'offline'));
         const closing = new Map(observed);
         for (const [projectId, operation] of operations) closing.set(projectId, operation.enrollment);
         for (const enrollment of closing.values()) {
