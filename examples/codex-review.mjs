@@ -11,6 +11,37 @@ const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import
 const disabledHostNotice =
   'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.';
 
+const startupEvent = (event, index) =>
+  (index === 0 && event.type === 'thread.started') ||
+  (event.type === 'item.completed' &&
+    event.item?.type === 'error' &&
+    event.item.message === disabledHostNotice);
+
+function rateLimited(stdout) {
+  try {
+    const events = stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    const start = events.findIndex((event) => event.type === 'turn.started');
+    const failure = events.at(-1);
+    const message = failure?.error?.message;
+    // shortcut: Codex 0.172.0 exec drops typed metadata; use typed HTTP status if exec adds it.
+    return (
+      failure?.type === 'turn.failed' &&
+      typeof message === 'string' &&
+      /^exceeded retry limit, last status: 429 Too Many Requests(?:, request id: [A-Za-z0-9_-]{1,128})?$/.test(
+        message,
+      ) &&
+      start >= 0 &&
+      events.slice(0, start).every(startupEvent) &&
+      events.slice(start + 1, -1).every((event) => event.type === 'error' && event.message === message)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class ReviewLaunchError extends Error {
   constructor(cause) {
     super(cause.message, { cause });
@@ -49,6 +80,16 @@ export function runCodex(binary, args, cwd, input) {
           return resolve({ stdout, stderr });
         }
         const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        if (
+          !bounded &&
+          Number.isInteger(error.code) &&
+          input !== undefined &&
+          inputDelivered &&
+          rateLimited(stdout)
+        )
+          return reject(
+            new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' }),
+          );
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
         );
@@ -164,6 +205,8 @@ export async function codexReview(config, instructions, input, invoke = runCodex
     ];
     await config.beforeReviewSend?.();
     const { stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input);
+    if (rateLimited(stdout))
+      throw new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' });
     try {
       const events = stdout
         .trim()
@@ -177,15 +220,7 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       );
       if (
         start >= 0 &&
-        events
-          .slice(0, start)
-          .every(
-            (e, i) =>
-              (i === 0 && e.type === 'thread.started') ||
-              (e.type === 'item.completed' &&
-                e.item?.type === 'error' &&
-                e.item.message === disabledHostNotice),
-          ) &&
+        events.slice(0, start).every(startupEvent) &&
         events.at(-1)?.type === 'turn.completed' &&
         messages.length === 1 &&
         [undefined, 'final_answer'].includes(messages[0].item.phase) &&
