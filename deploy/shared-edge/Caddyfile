@@ -1,0 +1,11 @@
+{$TICKETING_EDGE_HOST} {
+	@realm path /realms/ticketing/* /resources/*
+	handle @realm {
+		reverse_proxy ticketing-mcp-login:8080
+	}
+	@mcp path /mcp /.well-known/oauth-protected-resource/mcp
+	handle @mcp {
+		reverse_proxy ticketing-mcp-app:3000
+	}
+	respond 404
+}

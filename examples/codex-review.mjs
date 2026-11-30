@@ -67,6 +67,8 @@ export function runCodex(binary, args, cwd, input) {
 }
 
 export async function checkCodex(config, invoke = runCodex) {
+  if (config.reviewProxy !== undefined && config.reviewProxy !== 'headroom')
+    throw new Error('reviewProxy must be headroom or omitted.');
   if (typeof config.codexPath !== 'string' || !isAbsolute(config.codexPath))
     throw new Error('Set codexPath to the absolute path of the native Codex executable.');
   if (typeof config.reviewModel !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(config.reviewModel))
@@ -106,7 +108,21 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       '-c',
       'forced_login_method="chatgpt"',
       '-c',
-      'model_provider="openai"',
+      ...(config.reviewProxy === 'headroom'
+        ? [
+            'model_provider="headroom"',
+            '-c',
+            'model_providers.headroom.name="Headroom"',
+            '-c',
+            'model_providers.headroom.base_url="http://127.0.0.1:8787/v1"',
+            '-c',
+            'model_providers.headroom.wire_api="responses"',
+            '-c',
+            'model_providers.headroom.requires_openai_auth=true',
+            '-c',
+            'model_providers.headroom.supports_websockets=true',
+          ]
+        : ['model_provider="openai"']),
       '-c',
       'web_search="disabled"',
       '-c',

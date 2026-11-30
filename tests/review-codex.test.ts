@@ -11,6 +11,22 @@ const verdict = { decision: 'approve', feedback: 'fixture covered' };
 const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } };
 const start = { type: 'turn.started' };
 const end = { type: 'turn.completed' };
+it('pins the optional signed-in Headroom route to the private loopback proxy', async () => {
+  await assert.rejects(checkCodex({ ...config, reviewProxy: 'remote' }, assert.fail), /reviewProxy/);
+  const result = await codexReview(
+    { ...config, reviewProxy: 'headroom' },
+    'review',
+    'fixture',
+    async (_binary, args) => {
+      assert.ok(args.includes('model_provider="headroom"'));
+      assert.ok(args.includes('model_providers.headroom.base_url="http://127.0.0.1:8787/v1"'));
+      assert.ok(args.includes('model_providers.headroom.requires_openai_auth=true'));
+      assert.ok(!args.includes('model_provider="openai"'));
+      return { stdout: [start, message, end].map((e) => JSON.stringify(e)).join('\n') };
+    },
+  );
+  assert.deepEqual(result, verdict);
+});
 const disabledHost = {
   type: 'item.completed',
   item: {
