@@ -33,6 +33,7 @@ const transientLaunchCodes = new Set([
   'ENFILE',
   'ETXTBSY',
   'RATE_LIMITED',
+  'REVIEW_WATCHER_BUSY',
 ]);
 
 function reviewTransport(config) {
@@ -681,8 +682,9 @@ export async function modelReview(
   }
 }
 
-async function main() {
+export async function main(args = process.argv.slice(2), dependencies = {}) {
   const { values } = parseArgs({
+    args,
     options: {
       config: { type: 'string' },
       project: { type: 'string' },
@@ -705,7 +707,10 @@ async function main() {
   if (values.project && config.projectId !== values.project)
     throw new Error('Watcher config targets a different project than --project.');
   const runtime = await realpath(config.runtime);
-  if (runtime !== (await realpath(fileURLToPath(new URL('../dist/runtime.js', import.meta.url)))))
+  if (
+    !dependencies.createRuntime &&
+    runtime !== (await realpath(fileURLToPath(new URL('../dist/runtime.js', import.meta.url))))
+  )
     throw new Error('Launch the dispatcher from the same immutable release as the configured runtime.');
   const workspace = await realpath(config.workspace);
   const evidenceRoot = await realpath(config.evidenceRoot);
@@ -718,9 +723,13 @@ async function main() {
     throw new Error('bindingReviews must be a boolean.');
   if (config.bindingReviews && transport !== 'codex-cli')
     throw new Error('Binding reviews require codex-cli.');
+  if (config.enabled !== undefined && typeof config.enabled !== 'boolean')
+    throw new Error('enabled must be boolean.');
   const apiKey = transport === 'openai-responses' ? process.env.REVIEW_OPENAI_API_KEY?.trim() : undefined;
-  if (transport === 'codex-cli') await checkCodex(config);
-  else if (!apiKey) throw new Error('Set REVIEW_OPENAI_API_KEY to a dedicated OpenAI project key.');
+  if (config.enabled !== false) {
+    if (transport === 'codex-cli') await checkCodex(config, dependencies.invokeCodex);
+    else if (!apiKey) throw new Error('Set REVIEW_OPENAI_API_KEY to a dedicated OpenAI project key.');
+  }
   if (values.check) {
     console.log(
       JSON.stringify({
@@ -733,7 +742,8 @@ async function main() {
     );
     return;
   }
-  const { createRuntime } = await import(pathToFileURL(runtime).href);
+  const createRuntime =
+    dependencies.createRuntime ?? (await import(pathToFileURL(runtime).href)).createRuntime;
   const app = createRuntime({
     STORAGE_ADAPTER: 'sqlite',
     SQLITE_PATH: sqlite,
@@ -742,35 +752,128 @@ async function main() {
   });
   await mkdir(dirname(config.ledger), { recursive: true, mode: 0o700 });
   const db = openLedger(config.ledger);
-  const report = (event, data = {}) =>
-    console.log(JSON.stringify({ time: new Date().toISOString(), event, ...data }));
+  const now = dependencies.now ?? Date.now;
+  const instanceId = randomUUID();
+  let issue = null;
+  const output =
+    dependencies.report ??
+    ((event, data = {}) =>
+      console.log(JSON.stringify({ time: new Date(now()).toISOString(), event, ...data })));
+  const pendingIssue = (code) =>
+    code === 'REVIEW_WATCHER_BUSY'
+      ? code
+      : transientLaunchCodes.has(code)
+        ? 'PROVIDER_UNAVAILABLE'
+        : 'REVIEW_FAILED';
+  const report = (event, data = {}) => {
+    if (event === 'review_failed') issue = pendingIssue(data.code);
+    if (event === 'record_failed') issue = 'RECORD_FAILED';
+    output(event, data);
+  };
+  let state = config.enabled === false ? 'disabled' : 'healthy';
+  const observation = (active) => ({
+    project_id: config.projectId,
+    source: 'standalone',
+    instance_id: instanceId,
+    reviewer_id: config.reviewerId,
+    authority: config.bindingReviews ? 'binding' : 'advisory',
+    state,
+    active,
+    issue,
+    generation: null,
+    observed_at: new Date(now()).toISOString(),
+  });
+  const observe = async (active) => app.storage.observeReviewWatcher?.(observation(active));
+  const authorize = async () => {
+    if (await app.storage.reviewDispatch?.(config.projectId))
+      throw Object.assign(new Error('Shared review enrollment superseded this standalone watcher.'), {
+        code: 'REVIEW_DISPATCH_REVOKED',
+      });
+    const watchers = (await app.storage.reviewWatchers?.(config.projectId)) ?? [];
+    if (
+      watchers.some(
+        (row) =>
+          (row.active && row.instance_id !== instanceId) ||
+          (row.conflict_at && Date.parse(row.conflict_at) > now() - 60_000),
+      )
+    )
+      throw Object.assign(new Error('Another observed review call is active.'), {
+        code: 'REVIEW_WATCHER_BUSY',
+      });
+  };
+  let pulse = Promise.resolve();
+  const heartbeat = setInterval(() => {
+    pulse = pulse
+      .then(() => observe())
+      .catch(() => report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' }));
+  }, scanIntervalMs);
   try {
+    await observe(false);
+    if (config.enabled === false) return;
     report('watching', { project: config.projectId, reviewer: config.reviewerId });
     do {
+      issue = null;
       try {
         await scanReviews({
           ...config,
           app,
           db,
           report,
-          review: (request) =>
-            modelReview(
-              {
-                ...config,
-                apiKey,
-                reportEvidenceCoverage: (criteria) =>
-                  report('review_evidence_coverage', { submission: request.submission.id, criteria }),
-              },
-              request,
-            ),
+          reportPending: ({ code }) => {
+            issue ??= pendingIssue(code);
+          },
+          authorize,
+          async review(request) {
+            try {
+              return await modelReview(
+                {
+                  ...config,
+                  apiKey,
+                  async beforeReviewSend() {
+                    await authorize();
+                    if (!(await app.beginReviewProvider(config.reviewerId, observation())))
+                      throw new ReviewLaunchError({
+                        message: 'Another observed review call is active.',
+                        code: 'REVIEW_WATCHER_BUSY',
+                      });
+                  },
+                  reportEvidenceCoverage: (criteria) =>
+                    report('review_evidence_coverage', { submission: request.submission.id, criteria }),
+                },
+                request,
+                dependencies.fetch ?? fetch,
+                dependencies.invokeCodex,
+              );
+            } finally {
+              try {
+                state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+                await observe(false);
+              } catch {
+                report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+              }
+            }
+          },
         });
       } catch (error) {
-        report('scan_failed', { code: error.code ?? 'ERROR' });
-        if (values.once) process.exitCode = 1;
+        if (error.code !== 'REVIEW_DISPATCH_REVOKED') {
+          issue = error.code === 'REVIEW_WATCHER_BUSY' ? error.code : 'REVIEW_DISPATCH_ERROR';
+          report('scan_failed', { code: error.code ?? 'ERROR' });
+          if (values.once) process.exitCode = 1;
+        }
       }
+      state = (await app.storage.reviewDispatch?.(config.projectId)) ? 'yielded' : 'healthy';
+      await observe(false);
       if (!values.once) await delay(scanIntervalMs);
     } while (!values.once);
   } finally {
+    clearInterval(heartbeat);
+    await pulse;
+    state = config.enabled === false ? 'disabled' : 'offline';
+    try {
+      await observe(false);
+    } catch {
+      report('watcher_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+    }
     db.close();
     await Promise.all([app.storage.close(), app.searchAdapter.close()]);
   }

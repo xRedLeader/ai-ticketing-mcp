@@ -805,6 +805,25 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
     project,
     members: z.array(member.extend({ name: z.string(), kind: z.enum(['human', 'agent']) })),
     review_dispatch: reviewDispatch,
+    review_route: z
+      .object({
+        source: z.enum(['shared', 'standalone', 'unknown', 'conflicting']),
+        authority: z.enum(['binding', 'advisory', 'none', 'unknown']),
+        health: z.enum([
+          'unknown',
+          'enrolled',
+          'healthy',
+          'stale',
+          'offline',
+          'disabled',
+          'conflicting',
+          'blocked',
+        ]),
+        observed_at: timestamp.nullable(),
+        request_changes: z.literal('binding').optional(),
+        reason: z.string().optional(),
+      })
+      .strict(),
   }),
   project_create: projectReceipt,
   project_update: projectReceipt,

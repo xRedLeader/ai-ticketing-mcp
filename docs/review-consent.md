@@ -2,6 +2,8 @@
 
 Project sign-off policy, selected verifier, automatic dispatch, and permission to send evidence are separate choices. `project_get` returns the policy/verifier and `review_dispatch` with its authority, trigger, provider, evidence scope, backlog selection, cutoff and host health. A manual route grants no shared-host provider consent. Existing verifier/admin permissions continue to govern explicit manual review.
 
+`project_get.review_route` separately reports the [observed effective watcher route](effective-review-route.md), including standalone watchers that have no shared enrollment. Missing observations are unknown; they do not mean disabled.
+
 | Project policy | Final sign-off                  | Shared automatic route                                                                           |
 | -------------- | ------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `self`         | Submission completes the ticket | None                                                                                             |

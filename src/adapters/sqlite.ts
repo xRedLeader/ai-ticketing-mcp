@@ -24,10 +24,13 @@ import {
   type EmbeddingProfile,
   type SchedulingPolicy,
   type ReviewDispatch,
+  type ReviewWatcher,
+  type ReviewWatcherObservation,
 } from '../contracts.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
 import { milestoneProgress, milestoneProgressSql } from './milestones.js';
+import { nextReviewWatcher } from '../review-route.js';
 
 const knowledgeColumns = [
   'id',
@@ -437,6 +440,42 @@ function repository(db: DatabaseSync): Transaction {
     return `"${key}"`;
   };
   return {
+    async reviewWatchers(projectId) {
+      return db
+        .prepare('SELECT * FROM review_watchers WHERE project_id=? ORDER BY source')
+        .all(projectId)
+        .map((row) => ({ ...decode(row), active: row.active === 1 })) as unknown as ReviewWatcher[];
+    },
+    async setReviewWatcher(incoming) {
+      if (incoming.source === 'shared' && incoming.state === 'healthy') {
+        const registration = db
+          .prepare('SELECT generation FROM review_dispatches WHERE project_id=?')
+          .get(incoming.project_id);
+        if (registration?.generation !== incoming.generation) return;
+      }
+      const row = db
+        .prepare('SELECT * FROM review_watchers WHERE project_id=? AND source=?')
+        .get(incoming.project_id, incoming.source);
+      const next = nextReviewWatcher(
+        row ? ({ ...decode(row), active: row.active === 1 } as unknown as ReviewWatcher) : null,
+        incoming,
+      );
+      db.prepare(
+        'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue',
+      ).run(
+        next.project_id,
+        next.source,
+        next.instance_id,
+        next.reviewer_id,
+        next.authority,
+        next.state,
+        next.observed_at,
+        next.generation,
+        Number(next.active),
+        next.conflict_at,
+        next.issue,
+      );
+    },
     async pendingReviewCount(projectId) {
       return Number(
         db
@@ -834,6 +873,13 @@ class Handle {
   }
 }
 class SqliteStorage extends Handle implements StorageAdapter {
+  reviewWatchers(projectId: string) {
+    this.open();
+    return repository(this.db).reviewWatchers!(projectId);
+  }
+  observeReviewWatcher(observation: ReviewWatcherObservation) {
+    return this.transaction(observation.project_id, async (tx) => tx.setReviewWatcher!(observation));
+  }
   pendingReviewCount(projectId: string) {
     this.open();
     return repository(this.db).pendingReviewCount!(projectId);
@@ -945,6 +991,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           reviewDispatch,
           reviewDispatches,
           pendingReviewCount,
+          reviewWatchers,
         } = repository(db);
         const reader = {
           get,
@@ -956,6 +1003,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           reviewDispatch,
           reviewDispatches,
           pendingReviewCount,
+          reviewWatchers,
         };
         snapshotConnections.set(reader, { shared: this.shared, db });
         let result: T;
