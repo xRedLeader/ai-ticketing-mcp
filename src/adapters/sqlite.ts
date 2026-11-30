@@ -437,6 +437,13 @@ function repository(db: DatabaseSync): Transaction {
     return `"${key}"`;
   };
   return {
+    async pendingReviewCount(projectId) {
+      return Number(
+        db
+          .prepare("SELECT count(*) AS count FROM tickets WHERE project_id=? AND status='in_review'")
+          .get(projectId)!.count,
+      );
+    },
     async reviewDispatch(projectId) {
       const row = db.prepare('SELECT * FROM review_dispatches WHERE project_id=?').get(projectId);
       return row ? (decode(row) as unknown as ReviewDispatch) : null;
@@ -450,7 +457,18 @@ function repository(db: DatabaseSync): Transaction {
         .all(...(afterProjectId === undefined ? [] : [afterProjectId]), limit)
         .map(decode) as unknown as ReviewDispatch[];
     },
-    async setReviewDispatch(projectId, reviewerId, target) {
+    async setReviewDispatch(
+      projectId,
+      reviewerId,
+      target,
+      consent = {
+        authority: 'binding',
+        provider: 'openai',
+        evidence_scope: 'submission_and_project_evidence',
+        backlog: 'include_pending',
+        after_event_seq: 0,
+      },
+    ) {
       ensure(
         (reviewerId === null) === (target === null),
         'INVALID_INPUT',
@@ -466,8 +484,18 @@ function repository(db: DatabaseSync): Transaction {
         'Review target must be a configured alias.',
       );
       db.prepare(
-        'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation) VALUES(?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,heartbeat_at=NULL,issue=NULL WHERE review_dispatches.reviewer_id<>excluded.reviewer_id OR review_dispatches.target<>excluded.target',
-      ).run(projectId, reviewerId, target, randomUUID());
+        'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation,authority,provider,evidence_scope,backlog,after_event_seq) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,authority=excluded.authority,provider=excluded.provider,evidence_scope=excluded.evidence_scope,backlog=excluded.backlog,after_event_seq=excluded.after_event_seq,heartbeat_at=NULL,issue=NULL WHERE (review_dispatches.reviewer_id,review_dispatches.target,review_dispatches.authority,review_dispatches.provider,review_dispatches.evidence_scope,review_dispatches.backlog,review_dispatches.after_event_seq) IS NOT (excluded.reviewer_id,excluded.target,excluded.authority,excluded.provider,excluded.evidence_scope,excluded.backlog,excluded.after_event_seq)',
+      ).run(
+        projectId,
+        reviewerId,
+        target,
+        randomUUID(),
+        consent.authority,
+        consent.provider,
+        consent.evidence_scope,
+        consent.backlog,
+        consent.after_event_seq,
+      );
     },
     async executionStatusCounts(projectId, ticketId) {
       return Object.fromEntries(
@@ -806,6 +834,10 @@ class Handle {
   }
 }
 class SqliteStorage extends Handle implements StorageAdapter {
+  pendingReviewCount(projectId: string) {
+    this.open();
+    return repository(this.db).pendingReviewCount!(projectId);
+  }
   reviewDispatch(projectId: string) {
     this.open();
     return repository(this.db).reviewDispatch!(projectId);
@@ -912,6 +944,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           executionStatusCounts,
           reviewDispatch,
           reviewDispatches,
+          pendingReviewCount,
         } = repository(db);
         const reader = {
           get,
@@ -922,6 +955,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           executionStatusCounts,
           reviewDispatch,
           reviewDispatches,
+          pendingReviewCount,
         };
         snapshotConnections.set(reader, { shared: this.shared, db });
         let result: T;

@@ -56,6 +56,11 @@ export interface ReviewDispatch {
   generation: string;
   heartbeat_at: string | null;
   issue: string | null;
+  authority: 'advisory' | 'binding';
+  provider: 'openai';
+  evidence_scope: 'submission_and_project_evidence';
+  backlog: 'future_only' | 'include_pending';
+  after_event_seq: number;
 }
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
@@ -641,6 +646,7 @@ export interface Query<T> {
   offset?: number;
 }
 export interface Reader {
+  pendingReviewCount?(projectId: string): Promise<number>;
   reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
   /** Enrolled projects only, ordered by project_id with an exclusive cursor. */
   reviewDispatches?(limit: number, afterProjectId?: string): Promise<ReviewDispatch[]>;
@@ -674,7 +680,15 @@ export interface Reader {
 }
 export interface Transaction extends Reader {
   /** null/null disables; an unchanged association preserves generation and health. */
-  setReviewDispatch?(projectId: string, reviewerId: string | null, target: string | null): Promise<void>;
+  setReviewDispatch?(
+    projectId: string,
+    reviewerId: string | null,
+    target: string | null,
+    consent?: Pick<
+      ReviewDispatch,
+      'authority' | 'provider' | 'evidence_scope' | 'backlog' | 'after_event_seq'
+    >,
+  ): Promise<void>;
   /** Current automatic assignment provenance, including legacy same-actor pins. */
   automaticallyAssigned?(ticket: Ticket): Promise<boolean>;
   /** Serialize only reference writers/retrieval (shared) with operator retirement (exclusive). */

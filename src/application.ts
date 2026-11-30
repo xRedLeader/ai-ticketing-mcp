@@ -336,19 +336,88 @@ export class Application {
   }
   private async reviewDispatch(reader: Reader, project: Project) {
     const registration = await reader.reviewDispatch?.(project.id);
-    if (
-      !registration ||
-      project.policy !== 'independent' ||
-      project.reviewer_actor_id !== registration.reviewer_id
-    )
+    if (!registration || project.policy === 'self' || project.reviewer_actor_id !== registration.reviewer_id)
       return { mode: 'manual' as const };
     return {
       mode: 'automatic' as const,
       target: registration.target,
+      authority: registration.authority,
+      trigger: 'submission' as const,
+      provider: registration.provider,
+      evidence_scope: registration.evidence_scope,
+      backlog: registration.backlog,
+      after_event_seq: registration.after_event_seq,
       heartbeat_at: registration.heartbeat_at,
       issue: registration.issue,
       stale:
         !registration.heartbeat_at || Date.parse(registration.heartbeat_at) <= this.now().getTime() - 60_000,
+    };
+  }
+  private reviewConsent(input: any) {
+    ensure(
+      ['advisory', 'binding'].includes(input.review_authority) &&
+        input.dispatch_trigger === 'submission' &&
+        input.review_provider === 'openai' &&
+        input.review_evidence_scope === 'submission_and_project_evidence' &&
+        ['future_only', 'include_pending'].includes(input.review_backlog),
+      'REVIEW_CONSENT_REQUIRED',
+      'Explicitly choose review authority, submission trigger, OpenAI, submission_and_project_evidence and future_only or include_pending; preview before applying.',
+    );
+    return {
+      authority: input.review_authority as 'advisory' | 'binding',
+      provider: 'openai' as const,
+      evidence_scope: 'submission_and_project_evidence' as const,
+      backlog: input.review_backlog as 'future_only' | 'include_pending',
+    };
+  }
+  private async previewReviewDispatch(reader: Reader, project: Project | null, input: any) {
+    const consent = this.reviewConsent(input);
+    const policy = input.policy ?? project?.policy ?? 'independent';
+    const reviewerId = input.reviewer_actor_id ?? project?.reviewer_actor_id;
+    ensure(
+      policy !== 'self' && reviewerId,
+      'REVIEWER_REQUIRED',
+      'Select an independent or human-signoff project and its reviewer.',
+    );
+    ensure(
+      consent.authority !== 'binding' || policy === 'independent',
+      'FORBIDDEN',
+      'Automatic binding review requires independent AI sign-off; human sign-off permits advisory automation only.',
+    );
+    const reviewer = await this.actor(reviewerId, reader);
+    const member = project ? await reader.get('members', `${project.id}:${reviewerId}`) : null;
+    ensure(
+      reviewer.kind === 'agent' && (!project || member?.role === 'verifier' || member?.role === 'admin'),
+      'INVALID_REVIEWER',
+      'Automatic review requires the selected agent to have verifier or admin access.',
+    );
+    const current = project ? await reader.reviewDispatch?.(project.id) : null;
+    ensure(
+      !project || reader.pendingReviewCount,
+      'UNSUPPORTED_REVIEW_DISPATCH',
+      'Storage must support pending review counts before consent can be changed.',
+    );
+    const pendingCount = project ? await reader.pendingReviewCount!(project.id) : 0;
+    return {
+      project_id: project?.id ?? null,
+      reviewer_actor_id: reviewerId,
+      policy,
+      target: input.dispatch_target,
+      ...consent,
+      trigger: 'submission' as const,
+      pending_count: pendingCount,
+      affected_pending_count: consent.backlog === 'include_pending' ? pendingCount : 0,
+      preview_token: digest([
+        project?.id ?? null,
+        project?.event_seq ?? 0,
+        current?.generation ?? null,
+        policy,
+        reviewerId,
+        input.dispatch_target,
+        consent,
+      ]),
+      evidence_notice:
+        'OpenAI receives ticket title, description, criteria and blockers, submission summary and citation strings, plus bounded approved project .review-evidence bytes. Revocation prevents future sends and stale decisions; it cannot recall evidence already sent.',
     };
   }
   private async registerReviewDispatch(
@@ -356,6 +425,8 @@ export class Application {
     project: Project,
     actor: Actor,
     target: string | null,
+    input?: any,
+    creating = false,
   ) {
     ensure(
       tx.reviewDispatch && tx.setReviewDispatch,
@@ -364,23 +435,36 @@ export class Application {
     );
     const current = await tx.reviewDispatch(project.id);
     if (target) {
-      ensure(
-        project.policy === 'independent' && project.reviewer_actor_id,
-        'REVIEWER_REQUIRED',
-        'Automatic review requires an independent project with a selected agent reviewer.',
-      );
-      const reviewer = await this.actor(project.reviewer_actor_id, tx);
-      const member = await tx.get('members', `${project.id}:${reviewer.id}`);
-      ensure(
-        reviewer.kind === 'agent' && (member?.role === 'verifier' || member?.role === 'admin'),
-        'INVALID_REVIEWER',
-        'Automatic review requires the selected reviewer to be a registered agent with verifier or admin access.',
-      );
-      if (current?.reviewer_id !== reviewer.id || current.target !== target) {
-        await tx.setReviewDispatch(project.id, reviewer.id, target);
+      const preview = await this.previewReviewDispatch(tx, creating ? null : project, {
+        ...input,
+        policy: project.policy,
+        reviewer_actor_id: project.reviewer_actor_id,
+        dispatch_target: target,
+      });
+      const consent = this.reviewConsent(input);
+      if (
+        current?.reviewer_id !== project.reviewer_actor_id ||
+        current?.target !== target ||
+        current.authority !== consent.authority ||
+        current.provider !== consent.provider ||
+        current.evidence_scope !== consent.evidence_scope ||
+        current.backlog !== consent.backlog
+      ) {
+        ensure(
+          input.preview_token === preview.preview_token,
+          'REVIEW_PREVIEW_REQUIRED',
+          'Preview the current pending count and route first; it changed or no matching preview_token was supplied.',
+        );
+        await tx.setReviewDispatch(project.id, project.reviewer_actor_id!, target, {
+          ...consent,
+          after_event_seq: consent.backlog === 'future_only' ? project.event_seq : 0,
+        });
         await this.event(tx, project, actor, 'project.dispatcher_registered', project.id, {
-          reviewer_actor_id: reviewer.id,
+          reviewer_actor_id: project.reviewer_actor_id!,
           dispatch_target: target,
+          ...consent,
+          pending_count: preview.pending_count,
+          affected_pending_count: preview.affected_pending_count,
         });
       }
     } else if (current) {
@@ -3709,9 +3793,9 @@ export class Application {
           );
           if (reviewerId) {
             ensure(
-              data.policy === 'independent',
+              data.policy !== 'self',
               'INVALID_INPUT',
-              'Select a reviewer only for independent review.',
+              'Select a reviewer only for independent or human sign-off.',
             );
             ensure(
               await tx.get('actors', reviewerId),
@@ -3752,7 +3836,14 @@ export class Application {
           return data.review_dispatch
             ? {
                 ...created,
-                review_dispatch: await this.registerReviewDispatch(tx, created, actor, data.dispatch_target!),
+                review_dispatch: await this.registerReviewDispatch(
+                  tx,
+                  created,
+                  actor,
+                  data.dispatch_target!,
+                  data,
+                  true,
+                ),
               }
             : created;
         }
@@ -3769,9 +3860,9 @@ export class Application {
           );
           if (input.reviewer_actor_id) {
             ensure(
-              (input.policy ?? project.policy) === 'independent',
+              (input.policy ?? project.policy) !== 'self',
               'INVALID_INPUT',
-              'Select a reviewer only for independent review.',
+              'Select a reviewer only for independent or human sign-off.',
             );
             const reviewer = await tx.get('members', `${project.id}:${input.reviewer_actor_id}`);
             ensure(
@@ -3780,7 +3871,7 @@ export class Application {
               'Grant the selected reviewer a verifier or admin role in this project first.',
             );
             project.reviewer_actor_id = input.reviewer_actor_id;
-          } else if (input.policy && input.policy !== 'independent') delete project.reviewer_actor_id;
+          } else if (input.policy === 'self') delete project.reviewer_actor_id;
           this.schedulingPolicy({
             scheduling_policy:
               input.scheduling_policy === undefined
@@ -3797,13 +3888,21 @@ export class Application {
             if (input.scheduling_policy) project.scheduling_policy = input.scheduling_policy;
             else delete project.scheduling_policy;
           }
-          if (project.policy !== previousPolicy || project.reviewer_actor_id !== previousReviewer) {
+          if (input.review_dispatch === 'automatic')
+            await this.registerReviewDispatch(tx, project, actor, input.dispatch_target, input);
+          else if (
+            input.review_dispatch === 'manual' ||
+            project.policy !== previousPolicy ||
+            project.reviewer_actor_id !== previousReviewer
+          ) {
             const registration = await tx.reviewDispatch?.(project.id);
             if (registration) await this.registerReviewDispatch(tx, project, actor, null);
           }
           project.revision++;
           await this.event(tx, project, actor, 'project.updated', project.id, { revision: project.revision });
-          return project;
+          return input.review_dispatch
+            ? { ...project, review_dispatch: await this.reviewDispatch(tx, project) }
+            : project;
         }
         case 'project_dispatcher_register':
           return {
@@ -3813,6 +3912,7 @@ export class Application {
               project,
               actor,
               input.review_dispatch === 'automatic' ? input.dispatch_target : null,
+              input,
             ),
           };
         case 'member_set': {
@@ -4661,9 +4761,14 @@ export class Application {
         if (input.automatic) {
           const enrollment = await tx.reviewDispatch?.(project.id);
           ensure(
-            this.bindingReviewGeneration === enrollment?.generation &&
-              (!enrollment ||
-                (project.id === this.bindingReviewProjectId && enrollment.reviewer_id === actor.id)),
+            (!enrollment && this.bindingReviewGeneration === undefined) ||
+              (enrollment &&
+                enrollment.authority === 'binding' &&
+                enrollment.provider === 'openai' &&
+                enrollment.evidence_scope === 'submission_and_project_evidence' &&
+                this.bindingReviewGeneration === enrollment.generation &&
+                project.id === this.bindingReviewProjectId &&
+                enrollment.reviewer_id === actor.id),
             'FORBIDDEN',
             'This automatic reviewer registration is no longer current.',
           );
@@ -4683,6 +4788,26 @@ export class Application {
           'NOT_FOUND',
           'Submission not found.',
         );
+        if (input.automatic) {
+          const enrollment = await tx.reviewDispatch?.(project.id);
+          if (enrollment?.after_event_seq) {
+            const [event] = await tx.find('events', {
+              where: {
+                project_id: project.id,
+                entity_id: ticket.id,
+                type: 'ticket.submitted',
+                seq: { gt: enrollment.after_event_seq },
+              },
+              order: [{ field: 'seq', direction: 'desc' }],
+              limit: 1,
+            });
+            ensure(
+              event?.data.submission_id === submission.id,
+              'FORBIDDEN',
+              'This submission predates the future-only review consent.',
+            );
+          }
+        }
         ensure(
           submission.requirements_revision === ticket.requirements_revision,
           'STALE_SUBMISSION',
@@ -4969,6 +5094,19 @@ export class Application {
     bindContext = false,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (operation === 'project_dispatcher_preview')
+      return this.storage.readSnapshot(async (reader) => {
+        const actor = await this.actor(actorId, reader);
+        const project = input.project_id
+          ? await this.access(reader, actor, input.project_id, ['admin'])
+          : null;
+        ensure(
+          project || actor.system_admin,
+          'FORBIDDEN',
+          'System administrator access is required to preview a new project.',
+        );
+        return this.previewReviewDispatch(reader, project, input);
+      });
     if (operation === 'milestone_list' || operation === 'milestone_get')
       return this.storage.readSnapshot(async (reader) => {
         await this.access(reader, await this.actor(actorId, reader), input.project_id);

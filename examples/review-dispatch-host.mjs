@@ -115,7 +115,18 @@ async function authorizedTarget(storage, config, enrollment) {
   if (!target) throw problem('TARGET_NOT_AUTHORIZED');
   if (enrollment.reviewer_id !== target.reviewerId) throw problem('REVIEWER_MISMATCH');
   const project = await storage.get('projects', enrollment.project_id);
-  if (!project || project.policy !== 'independent') throw problem('PROJECT_NOT_INDEPENDENT');
+  if (
+    !project ||
+    project.policy === 'self' ||
+    (enrollment.authority === 'binding' && project.policy !== 'independent')
+  )
+    throw problem('PROJECT_NOT_INDEPENDENT');
+  if (
+    !['advisory', 'binding'].includes(enrollment.authority) ||
+    enrollment.provider !== 'openai' ||
+    enrollment.evidence_scope !== 'submission_and_project_evidence'
+  )
+    throw problem('TARGET_NOT_AUTHORIZED');
   if (!/^[A-Z][A-Z0-9]{1,11}$/.test(project.key)) throw problem('TARGET_NOT_AUTHORIZED');
   if (project.reviewer_actor_id !== target.reviewerId) throw problem('REVIEWER_MISMATCH');
   const [actor, members] = await Promise.all([
@@ -236,6 +247,7 @@ export async function createReviewHost(input, dependencies = {}) {
             const reviewConfig = {
               ...config,
               ...paths,
+              bindingReviews: enrollment.authority === 'binding',
               beforeReviewSend: authorize,
             };
             await scanReviews({
@@ -244,7 +256,21 @@ export async function createReviewHost(input, dependencies = {}) {
               projectId: enrollment.project_id,
               reviewerId: enrollment.reviewer_id,
               enrollmentGeneration: enrollment.generation,
-              bindingReviews: true,
+              bindingReviews: enrollment.authority === 'binding',
+              async eligibleSubmission(submission) {
+                if (!enrollment.after_event_seq) return true;
+                const [event] = await catalog.storage.find('events', {
+                  where: {
+                    project_id: enrollment.project_id,
+                    entity_id: submission.ticket_id,
+                    type: 'ticket.submitted',
+                    seq: { gt: enrollment.after_event_seq },
+                  },
+                  order: [{ field: 'seq', direction: 'desc' }],
+                  limit: 1,
+                });
+                return event?.data.submission_id === submission.id;
+              },
               authorize,
               reportPending: ({ code }) => {
                 observedIssue ??= reviewIssue(code);

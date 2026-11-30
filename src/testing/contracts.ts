@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 export { registerReviewDispatchStorageContractTests } from './review-dispatch-storage-contracts.js';
+export { registerReviewConsentContractTests } from './review-consent-contracts.js';
 export { registerWakeContractTests } from './wake-contracts.js';
 export { registerHandoffContractTests } from './handoff-contracts.js';
 export { registerIdeaContractTests } from './idea-contracts.js';

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createRuntime } from '../src/runtime.js';
 import { fixture } from '../src/testing/contracts.js';
+import { explicitReviewRoute } from './fixtures/review-route.js';
 // @ts-expect-error The standalone provider adapter runs directly on Node.
 import { ReviewLaunchError } from '../examples/codex-review.mjs';
 // @ts-expect-error The installed supervisor runs directly on Node.
@@ -37,10 +38,15 @@ async function setup(t: TestContext) {
       expected_revision: current!.revision,
       reviewer_actor_id: f.other.id,
     });
-    await project.call(project.admin.id, 'project_dispatcher_register', {
-      review_dispatch: 'automatic',
-      dispatch_target: target,
-    });
+    await project.call(
+      project.admin.id,
+      'project_dispatcher_register',
+      await explicitReviewRoute((name, args) => project.app.execute(project.admin.id, name, args), {
+        project_id: project.project.id,
+        review_dispatch: 'automatic',
+        dispatch_target: target,
+      }),
+    );
     const evidenceRoot = join(workspaceRoot, project.project.key, '.review-evidence');
     await mkdir(evidenceRoot, { recursive: true });
     await writeFile(join(evidenceRoot, 'receipt.txt'), 'The access check passed.');
@@ -86,13 +92,20 @@ async function setup(t: TestContext) {
           type: 'item.completed',
           item: {
             type: 'agent_message',
-            text: JSON.stringify({
-              name: 'ticket_review',
-              arguments: verdict ?? {
-                decision: 'approve',
-                feedback: 'The receipt independently supports the criterion.',
-              },
-            }),
+            text: JSON.stringify(
+              args[args.indexOf('--output-schema') + 1].endsWith('ticket-review.schema.json')
+                ? {
+                    name: 'ticket_review',
+                    arguments: verdict ?? {
+                      decision: 'approve',
+                      feedback: 'The receipt independently supports the criterion.',
+                    },
+                  }
+                : (verdict ?? {
+                    decision: 'approve',
+                    feedback: 'The receipt independently supports the criterion.',
+                  }),
+            ),
           },
         },
         { type: 'turn.completed' },
@@ -155,6 +168,91 @@ it('discovers existing and future enrollments with one config and deduplicates a
   const health = await s.adapters.storage.reviewDispatch!(future.project.id);
   assert.ok(health!.heartbeat_at);
   assert.equal(health!.issue, null);
+});
+
+it('future-only excludes an older submission despite new comments and admits a genuine later submission', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const old = await s.submit(s.f);
+  const request = await explicitReviewRoute((name, args) => s.f.app.execute(s.f.admin.id, name, args), {
+    project_id: s.f.project.id,
+    review_dispatch: 'automatic',
+    dispatch_target: 'local',
+    review_backlog: 'future_only',
+  });
+  await s.f.call(s.f.admin.id, 'project_dispatcher_register', request);
+  await s.f.call(s.f.worker.id, 'ticket_note', {
+    ticket_id: old.ticket.id,
+    kind: 'comment',
+    body: 'Later context does not create a new submission.',
+  });
+  const fresh = await s.submit(s.f);
+  const host = await s.host();
+  await host.runOnce();
+  assert.equal(s.launches(), 1);
+  assert.equal((await s.f.read(old.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await s.f.read(fresh.ticket.id)).ticket.status, 'done');
+  await s.f.call(s.f.other.id, 'ticket_review', {
+    ticket_id: old.ticket.id,
+    submission_id: old.submission.id,
+    expected_revision: (await s.f.read(old.ticket.id)).ticket.revision,
+    decision: 'request_changes',
+    feedback: 'Manual reviewer requests a fresh submission.',
+  });
+  const claim = await s.f.claim(old.ticket.id);
+  const detail = await s.f.read(old.ticket.id);
+  await s.f.call(s.f.worker.id, 'ticket_submit', {
+    ticket_id: old.ticket.id,
+    claim_token: claim.claim.token,
+    expected_revision: detail.ticket.revision,
+    summary: 'Fresh submitted local receipt.',
+    evidence: detail.criteria.map((criterion: { id: string }) => ({
+      criterion_id: criterion.id,
+      result: 'pass',
+      summary: 'Checked.',
+      references: ['.review-evidence/receipt.txt'],
+    })),
+  });
+  await host.runOnce();
+  assert.equal(s.launches(), 2);
+  assert.equal((await s.f.read(old.ticket.id)).ticket.status, 'done');
+});
+
+it('human-signoff advisory routes send approved evidence but neither verdict changes ticket state', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  const host = await s.host();
+  for (const decision of ['request_changes', 'approve']) {
+    const current = (await s.f.read(pending.ticket.id)).ticket;
+    const project = (await s.adapters.storage.get('projects', s.f.project.id))!;
+    const route = await explicitReviewRoute((name, args) => s.f.app.execute(s.f.admin.id, name, args), {
+      project_id: project.id,
+      policy: 'human',
+      review_dispatch: 'automatic',
+      dispatch_target: 'local',
+      review_authority: 'advisory',
+    });
+    await s.f.call(s.f.admin.id, 'project_update', { ...route, expected_revision: project.revision });
+    s.onReview(async () => ({ decision, feedback: 'Advisory result only.' }));
+    await host.runOnce();
+    assert.equal((await s.f.read(pending.ticket.id)).ticket.revision, current.revision);
+    assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'in_review');
+    assert.equal(
+      (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
+      0,
+    );
+    await s.f.call(s.f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+  }
+  assert.equal(s.launches(), 2);
+  await s.f.call(s.f.reviewer.id, 'ticket_review', {
+    ticket_id: pending.ticket.id,
+    submission_id: pending.submission.id,
+    expected_revision: (await s.f.read(pending.ticket.id)).ticket.revision,
+    decision: 'approve',
+    feedback: 'Human sign-off after independent inspection.',
+  });
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
 });
 
 it('attributes a missing-evidence rejection to the verifier and fences an unsupported approval', async (t) => {
@@ -313,10 +411,15 @@ it('revokes an in-flight result and reviews afresh after re-enrollment instead o
   const before = await s.adapters.storage.reviewDispatch!(s.f.project.id);
   s.onReview(async () => {
     await s.f.call(s.f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
-    await s.f.call(s.f.admin.id, 'project_dispatcher_register', {
-      review_dispatch: 'automatic',
-      dispatch_target: 'local',
-    });
+    await s.f.call(
+      s.f.admin.id,
+      'project_dispatcher_register',
+      await explicitReviewRoute((name, args) => s.f.app.execute(s.f.admin.id, name, args), {
+        project_id: s.f.project.id,
+        review_dispatch: 'automatic',
+        dispatch_target: 'local',
+      }),
+    );
   });
   const host = await s.host();
   await host.runOnce();

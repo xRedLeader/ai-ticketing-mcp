@@ -91,8 +91,9 @@ export function openLedger(path) {
   return db;
 }
 
-function reviewerRoute(project, member, reviewerId) {
-  if (project?.policy !== 'independent') return 'Independent review must be enabled for this project.';
+function reviewerRoute(project, member, reviewerId, bindingReviews = true) {
+  if (project?.policy !== 'independent' && !(project?.policy === 'human' && !bindingReviews))
+    return 'Independent review or human sign-off with advisory automation must be enabled.';
   if (project.reviewer_actor_id !== reviewerId) return 'Select the configured reviewer with project_update.';
   if (member?.kind !== 'agent' || !['verifier', 'admin'].includes(member.role))
     return 'Select a registered agent with verifier or admin membership.';
@@ -123,6 +124,7 @@ export async function scanReviews({
   review,
   bindingReviews = false,
   enrollmentGeneration = null,
+  eligibleSubmission = async () => true,
   authorize = async () => {},
   reportPending = () => {},
   report = () => {},
@@ -138,6 +140,7 @@ export async function scanReviews({
       project,
       members.find((member) => member.actor_id === reviewerId),
       reviewerId,
+      bindingReviews,
     );
   };
   if (!(await stillAssigned())) return;
@@ -192,6 +195,7 @@ export async function scanReviews({
       reportPending({ ticket: item.key, code: 'REVIEW_EVIDENCE_INCOMPLETE' });
       continue;
     }
+    if (!(await eligibleSubmission(submission))) continue;
     if (
       submission.evidence.some(({ references }) =>
         references.some((reference) => reference.startsWith('execution:')),
@@ -350,7 +354,7 @@ export async function scanReviews({
         revision,
         generation: enrollmentGeneration,
       });
-    if (decision.decision === 'approve' && !bindingReviews) {
+    if (!bindingReviews && (enrollmentGeneration !== null || decision.decision === 'approve')) {
       if (finishDecision(encoded).changes)
         report('approval_required', { ticket: ticket.key, submission: id });
       continue;

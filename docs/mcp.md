@@ -19,7 +19,7 @@ Every profile includes `project_list`, `project_get`, `ticket_context`, `ticket_
 | `planner` (30 tools)    | `idea_create`, `idea_list`, `idea_get`, `idea_triage`, `spike_schedule`, `spike_list`, `spike_get`, `milestone_list`, `milestone_get`, `milestone_create`, `milestone_update`, `milestone_complete`, `ticket_milestone_set`, `tickets_create`, `ticket_update`, `ticket_transition`, `ticket_link`, `ticket_note`, `knowledge_write`, `ticket_github_refresh` | planning           |
 | `researcher` (19 tools) | Research discovery/claim/results, project and idea reads, checkpoint/context recovery and registered execution; see [research](research.md)                                                                                                                                                                                                                   | execution, handoff |
 | `reviewer` (14 tools)   | `ticket_review`, `ticket_note`, `ticket_github_refresh`, `artifact_read`                                                                                                                                                                                                                                                                                      | verification       |
-| `full` (51 tools)       | All tools below, including project administration, `work_next`, and `run_timeline`                                                                                                                                                                                                                                                                            | all four           |
+| `full` (52 tools)       | All tools below, including project administration, `work_next`, and `run_timeline`                                                                                                                                                                                                                                                                            | all four           |
 
 Profiles are not an access-control boundary. They select tool exposure; every operation retains its OAuth scope and project-role checks. Resources remain independently authorized and available in every profile. Guides and prompts follow the selected profile; the tool surface works without either.
 
@@ -31,18 +31,18 @@ Use the [execution companion](execution-companion.md) to configure registered sc
 
 ## Tools
 
-| Group                      | Tools                                                                                                                   |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Projects                   | `project_list`, `project_get`, `project_create`, `project_update`, `project_dispatcher_register`, `member_set`          |
-| Research                   | `spike_schedule`, `spike_list`, `spike_get`, `spike_claim`, `spike_complete`                                            |
-| Ideas                      | `idea_create`, `idea_list`, `idea_get`, `idea_triage`                                                                   |
-| Tickets                    | `tickets_create`, `ticket_list`, `ticket_get`, `ticket_update`, `ticket_transition`, `ticket_link`, `ticket_history`    |
-| Coordination               | `work_next`, `work_claim`, `work_heartbeat`, `work_release`, `ticket_checkpoint`                                        |
-| Registered execution       | `run_submit`, `run_wait`, `run_get`, `run_cancel`, `artifact_read`, `run_timeline`                                      |
-| Collaboration and evidence | `ticket_note`, `ticket_submit`, `ticket_review`                                                                         |
-| Retrieval                  | `ticket_context`, `search`, `knowledge_get`, `knowledge_write`, `checkpoint_get`                                        |
-| Changes                    | `changes_since`                                                                                                         |
-| Milestones                 | `milestone_create`, `milestone_update`, `milestone_complete`, `ticket_milestone_set`, `milestone_list`, `milestone_get` |
+| Group                      | Tools                                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Projects                   | `project_list`, `project_get`, `project_create`, `project_update`, `project_dispatcher_preview`, `project_dispatcher_register`, `member_set` |
+| Research                   | `spike_schedule`, `spike_list`, `spike_get`, `spike_claim`, `spike_complete`                                                                 |
+| Ideas                      | `idea_create`, `idea_list`, `idea_get`, `idea_triage`                                                                                        |
+| Tickets                    | `tickets_create`, `ticket_list`, `ticket_get`, `ticket_update`, `ticket_transition`, `ticket_link`, `ticket_history`                         |
+| Coordination               | `work_next`, `work_claim`, `work_heartbeat`, `work_release`, `ticket_checkpoint`                                                             |
+| Registered execution       | `run_submit`, `run_wait`, `run_get`, `run_cancel`, `artifact_read`, `run_timeline`                                                           |
+| Collaboration and evidence | `ticket_note`, `ticket_submit`, `ticket_review`                                                                                              |
+| Retrieval                  | `ticket_context`, `search`, `knowledge_get`, `knowledge_write`, `checkpoint_get`                                                             |
+| Changes                    | `changes_since`                                                                                                                              |
+| Milestones                 | `milestone_create`, `milestone_update`, `milestone_complete`, `ticket_milestone_set`, `milestone_list`, `milestone_get`                      |
 
 `idea_create` captures `title`, `problem`, `proposal` (the possible improvement), and `why`. Contributors and admins can submit and triage; all project members can read. Planner and full profiles expose idea tools without changing these permissions. Ideas are separate from delivery tickets and never enter `work_next` or `work_claim`.
 
@@ -62,7 +62,7 @@ Requirement edits revoke claims and invalidate affected reviews, completed depen
 
 ## Independent review
 
-To start automatic reviews on a configured host, supply `review_dispatch: "automatic"` and its `dispatch_target` alias on `project_create`. Existing project admins can use `project_dispatcher_register` in the full profile. Both routes use the project's assigned agent verifier. Every member can check `project_get.review_dispatch` for the target, last heartbeat and current issue. Repeating enrollment for the same assignment preserves its health and pending work. [Host configuration and enrollment](operations.md#enroll-projects-on-a-shared-review-host)
+Automatic review requires [explicit authority and provider/evidence consent](review-consent.md). Use `project_dispatcher_preview` to inspect pending counts and choose future-only or backlog scope, then apply its token through project creation/update or `project_dispatcher_register`. Advisory routes never change ticket state; human policy always requires human sign-off. `project_get.review_dispatch` exposes the current consent and host health. Revocation cannot recall already-sent evidence. [Host configuration and enrollment](operations.md#enroll-projects-on-a-shared-review-host).
 
 New independent projects (the default policy) require `reviewer_actor_id` for a registered identity. `project_create` grants it verifier access unless it already owns the project. When enabling independent review with `project_update`, grant and select a verifier or admin first. Select a replacement before removing the selected reviewer's access. Existing independent projects without a selection and old idempotent receipts remain valid. The local dispatcher requires the assigned agent to have verifier or admin access. [Dispatcher setup](operations.md#automatic-local-independent-review)
 
