@@ -6,7 +6,6 @@ import { write } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { createRuntime } from './runtime.js';
 import { createAuthenticator } from './auth.js';
 import { createHttpServer } from './http.js';
 import { createMcpServer } from './mcp.js';
@@ -185,6 +184,7 @@ async function main() {
     'INVALID_CONFIG',
     'MCP_WORKER_GUIDE_FILE must be an absolute file path.',
   );
+  const { createRuntime } = await import('./runtime.js');
   const app = createRuntime(runtimeEnv);
   let profiler: ProfileRecorder | undefined;
   let keepAlive = false;
