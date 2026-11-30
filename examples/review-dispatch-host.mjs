@@ -46,7 +46,6 @@ async function hostConfig(input, dependencies) {
     storageAdapter: 'postgres',
     ...input,
     reviewTransport: 'codex-cli',
-    bindingReviews: true,
   };
   if (!['sqlite', 'postgres'].includes(config.storageAdapter))
     throw new Error('storageAdapter must be sqlite or postgres.');
@@ -337,7 +336,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
   if (values.check) {
     const host = await createReviewHost(config, dependencies);
     await host.close();
-    console.log(JSON.stringify({ ready: true, transport: 'codex-cli', bindingReviews: true }));
+    console.log(JSON.stringify({ ready: true, transport: 'codex-cli', authority: 'per_project_consent' }));
     return;
   }
   const host = await createReviewHost(config, dependencies);

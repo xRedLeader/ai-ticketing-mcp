@@ -334,7 +334,12 @@ it('rejects evidence directory redirects before provider send and validates --ch
   await host.close();
   const configFile = join(s.directory, 'host.json');
   await writeFile(configFile, JSON.stringify(s.config));
+  const output: string[] = [];
+  const log = t.mock.method(console, 'log', (line: string) => output.push(line));
   await main(['--config', configFile, '--check'], s.dependencies);
+  log.mock.restore();
+  assert.equal(JSON.parse(output.at(-1)!).authority, 'per_project_consent');
+  assert.equal(JSON.parse(output.at(-1)!).bindingReviews, undefined);
   assert.equal(s.launches(), 0);
   const prior = process.exitCode;
   try {
