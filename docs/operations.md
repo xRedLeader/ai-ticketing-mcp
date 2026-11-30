@@ -110,6 +110,14 @@ Start-ScheduledTask -TaskName 'AI Ticketing Shared Review Host'
 
 The `review_dispatch` field in `project_get` reports shared-host enrollment. Use the standalone launcher's own process and ledger to check a project still configured that way.
 
+### Shared Caddy edge and private Headroom proxy
+
+The `deploy/shared-edge/compose.yaml` overlay applies after `compose.yaml` and `deploy/compose.production.yaml`. Set `RELEASE` to the source revision, `WEBSITE_EDGE_NETWORK` to the existing Caddy network, and `TICKETING_STATE` to a private directory containing the generated production realm, reviewer config and approved evidence workspaces. Configure one public hostname for both MCP and the login realm. Add the supplied Caddy site block to the existing proxy with its hostname substituted. Only the MCP resource, its discovery document, the ticketing realm and login assets are routed. Database credentials and the private coordinator client secret belong on the server or in the authorized client's secret store.
+
+Build the application image first, then the reviewer and Headroom images. Set `"reviewProxy": "headroom"` in the private host config. Set its ledger to `/var/lib/ticketing-review/ledger.sqlite`, workspace root to `/srv/review-projects`, and executable to `/usr/local/bin/codex`. The reviewer and Headroom share a network namespace. Headroom listens on loopback and uses passthrough mode to preserve review evidence. Its port is private. The Codex credential volume is separate from ticket and evidence storage.
+
+With the database migrated and Headroom healthy, use `docker compose run --rm --no-deps --entrypoint codex reviewer login --device-auth` as the deployment operator. Complete the login in your browser. Run `docker compose run --rm --no-deps reviewer --config /etc/ticketing-review.json --check` before starting the reviewer service. Supply the same Compose project, environment file and overlays for every command. Verify the public endpoint through an authenticated MCP client and verify that anonymous requests get HTTP 401.
+
 `node examples/review-dispatch.mjs --config PATH` checks one project's `in_review` queue every five seconds, including submissions already waiting at startup. Use Node 24+ and the matching built SQLite runtime. The private JSON configuration has absolute paths `runtime` (the built `runtime.js`), `sqlite` (the live store), `ledger` (a private local SQLite file), `workspace` (the checkout), and `evidenceRoot` (a dedicated directory containing only publishable review evidence), plus `projectId` and `reviewerId` UUIDs. Set the project's `reviewer_actor_id` to the registered agent with verifier access.
 
 Both transports send the bounded review packet to OpenAI. Enable dispatch only for projects authorized to send that evidence. Choose the transport in the watcher's private configuration.

@@ -2,8 +2,8 @@ ARG RELEASE
 FROM ai-ticketing:${RELEASE}
 USER root
 RUN npm install --prefix /opt/reviewer --omit=dev @openai/codex@0.172.0 \
-    && binary="$(find /opt/reviewer -type f -path '*/codex/codex' -print -quit)" \
-    && test -x "$binary" && ln -s "$binary" /usr/local/bin/codex \
+    && binary="$(find /opt/reviewer/node_modules/@openai -type f -path '*/vendor/*/bin/codex' -print -quit)" \
+    && test -x "$binary" && ln -s "$binary" /usr/local/bin/codex && codex --version \
     && mkdir -p /home/node/.codex /var/lib/ticketing-review \
     && chown node:node /home/node/.codex /var/lib/ticketing-review \
     && chmod 700 /home/node/.codex /var/lib/ticketing-review
