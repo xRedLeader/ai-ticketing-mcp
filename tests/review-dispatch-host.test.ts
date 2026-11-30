@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { it, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
@@ -367,6 +369,84 @@ it('isolates a provider launch failure and keeps private diagnostics out of proj
   assert.equal((await next.read(successful.ticket.id)).ticket.status, 'done');
   assert.equal((await s.adapters.storage.reviewDispatch!(s.f.project.id))!.issue, 'PROVIDER_UNAVAILABLE');
   assert.doesNotMatch(JSON.stringify(s.events), /private-provider-sentinel/);
+});
+
+it('retries repeated pre-send watcher contention without consuming provider attempts or duplicating sends', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let blocked = true;
+  let watcherReads = 0;
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    if (!env?.BINDING_REVIEW_PROJECT_ID) {
+      const read = app.storage.reviewWatchers!.bind(app.storage);
+      app.storage.reviewWatchers = async (projectId) => {
+        const watchers = await read(projectId);
+        // The fourth authorization check is immediately before the provider send.
+        if (++watcherReads === 4 && blocked)
+          return [...watchers, { ...watchers[0]!, instance_id: randomUUID(), active: true }];
+        return watchers;
+      };
+    }
+    return app;
+  };
+  const host = await s.host();
+  for (let waits = 0; waits < 5; waits++) {
+    watcherReads = 0;
+    assert.deepEqual(await host.runOnce(), { projects: 1, issues: 1 });
+    assert.equal(s.events.at(-1)?.code, 'REVIEW_WATCHER_BUSY');
+    assert.equal(s.launches(), 0);
+    assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'in_review');
+    const ledger = new DatabaseSync(s.config.ledger, { readOnly: true });
+    try {
+      const row = ledger
+        .prepare('SELECT attempts,retry_at_ms FROM review_dispatch WHERE submission_id=?')
+        .get(pending.submission.id);
+      assert.equal(row!.attempts, 0);
+      assert.ok(Number(row!.retry_at_ms) > Date.now());
+    } finally {
+      ledger.close();
+    }
+    t.mock.timers.tick(61_000);
+    s.f.clock.now = new Date();
+  }
+  blocked = false;
+  watcherReads = 0;
+  assert.deepEqual(await host.runOnce(), { projects: 1, issues: 0 });
+  assert.equal(s.launches(), 1);
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
+  await host.close();
+  const restarted = await s.host();
+  await restarted.runOnce();
+  assert.equal(s.launches(), 1);
+  assert.equal(
+    (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
+    1,
+  );
+});
+
+it('keeps actual provider launch failures bounded after pre-send admission succeeds', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  s.onReview(async () => {
+    throw new ReviewLaunchError({ code: 'EACCES', message: 'fake provider unavailable' });
+  });
+  const host = await s.host();
+  for (let scans = 0; scans < 5; scans++) {
+    await host.runOnce();
+    t.mock.timers.tick(61_000);
+    s.f.clock.now = new Date();
+  }
+  assert.equal(s.launches(), 3);
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'in_review');
+  assert.equal(
+    (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
+    0,
+  );
 });
 
 it('keeps every enrollment heartbeat current while a provider review is pending', async (t) => {

@@ -181,7 +181,8 @@ export async function scanReviews({
     AND lease_expires_at_ms>:now`;
   const renew = db.prepare(`UPDATE review_dispatch SET lease_expires_at_ms=:expires WHERE ${ownsAttempt}`);
   const settle = db.prepare(`UPDATE review_dispatch SET state=:state, decision=:decision,
-    retry_at_ms=:retryAt, lease_expires_at_ms=NULL, failure_code=:failureCode WHERE ${ownsAttempt}`);
+    retry_at_ms=:retryAt, lease_expires_at_ms=NULL, failure_code=:failureCode,
+    attempts=attempts-:unspentAttempt WHERE ${ownsAttempt}`);
   const finish = db.prepare(
     `UPDATE review_dispatch SET state='finished', decision=:advice
       WHERE submission_id=:id AND reviewer_id=:reviewer AND state='decision' AND decision=:decision
@@ -299,8 +300,11 @@ export async function scanReviews({
         { attempt_id: attemptId, attempt_number: attempt, binding: bindingReviews },
         `${attemptId}:started`,
       );
-      const observeProvider = (type, fields = {}) =>
+      let providerStarted = false;
+      const observeProvider = (type, fields = {}) => {
+        if (type === 'provider_started') providerStarted = true;
         observe(type, { ...fields, attempt_id: attemptId }, `${attemptId}:${type}`);
+      };
       report('started', { ticket: ticket.key, submission: submission.id, attempt });
       const heartbeat = setInterval(() => {
         const time = now();
@@ -338,8 +342,12 @@ export async function scanReviews({
           },
           `${attemptId}:failed`,
         );
-        const retryAt =
-          error instanceof ReviewLaunchError && transientLaunchCodes.has(error.code) && attempt < maxAttempts
+        const admissionBusy = !providerStarted && error?.code === 'REVIEW_WATCHER_BUSY';
+        const retryAt = admissionBusy
+          ? now() + scanIntervalMs
+          : error instanceof ReviewLaunchError &&
+              transientLaunchCodes.has(error.code) &&
+              attempt < maxAttempts
             ? now() + scanIntervalMs * attempt
             : null;
         if (
@@ -351,6 +359,7 @@ export async function scanReviews({
             decision: null,
             retryAt,
             failureCode: error?.code ?? 'REVIEW_ERROR',
+            unspentAttempt: admissionBusy ? 1 : 0,
           }).changes
         )
           continue;
@@ -381,6 +390,7 @@ export async function scanReviews({
           decision: encoded,
           retryAt: null,
           failureCode: null,
+          unspentAttempt: 0,
         }).changes
       ) {
         report('lease_lost', { ticket: ticket.key, submission: id, attempt });
