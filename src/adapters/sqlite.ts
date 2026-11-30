@@ -26,7 +26,10 @@ import {
   type ReviewDispatch,
   type ReviewWatcher,
   type ReviewWatcherObservation,
+  type ReviewProgressRecord,
+  type ReviewProgressObservation,
 } from '../contracts.js';
+import { observeReviewProgress as persistReviewProgress, reviewProgressColumns } from '../review-progress.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
 import { milestoneProgress, milestoneProgressSql } from './milestones.js';
@@ -440,6 +443,22 @@ function repository(db: DatabaseSync): Transaction {
     return `"${key}"`;
   };
   return {
+    async reviewProgress(projectId, ticketId) {
+      return (
+        (db
+          .prepare('SELECT * FROM review_progress WHERE project_id=? AND ticket_id=?')
+          .get(projectId, ticketId) as unknown as ReviewProgressRecord | undefined) ?? null
+      );
+    },
+    async setReviewProgress(progress) {
+      db.prepare(
+        `INSERT INTO review_progress(${reviewProgressColumns.join(',')}) VALUES(${reviewProgressColumns.map(() => '?').join(',')})
+        ON CONFLICT(project_id,ticket_id) DO UPDATE SET ${reviewProgressColumns
+          .filter((name) => !['project_id', 'ticket_id'].includes(name))
+          .map((name) => `${name}=excluded.${name}`)
+          .join(',')}`,
+      ).run(...reviewProgressColumns.map((name) => progress[name]));
+    },
     async reviewWatchers(projectId) {
       return db
         .prepare('SELECT * FROM review_watchers WHERE project_id=? ORDER BY source')
@@ -874,6 +893,13 @@ class Handle {
   }
 }
 class SqliteStorage extends Handle implements StorageAdapter {
+  reviewProgress(projectId: string, ticketId: string) {
+    this.open();
+    return repository(this.db).reviewProgress!(projectId, ticketId);
+  }
+  observeReviewProgress(observation: ReviewProgressObservation) {
+    return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
+  }
   reviewWatchers(projectId: string) {
     this.open();
     return repository(this.db).reviewWatchers!(projectId);
@@ -993,6 +1019,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           reviewDispatches,
           pendingReviewCount,
           reviewWatchers,
+          reviewProgress,
         } = repository(db);
         const reader = {
           get,
@@ -1005,6 +1032,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           reviewDispatches,
           pendingReviewCount,
           reviewWatchers,
+          reviewProgress,
         };
         snapshotConnections.set(reader, { shared: this.shared, db });
         let result: T;

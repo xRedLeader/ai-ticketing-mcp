@@ -240,6 +240,12 @@ it('human-signoff advisory routes send approved evidence but neither verdict cha
     await host.runOnce();
     assert.equal((await s.f.read(pending.ticket.id)).ticket.revision, current.revision);
     assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'in_review');
+    const progress = (await s.f.read(pending.ticket.id)).review_progress;
+    assert.equal(progress.state, 'awaiting_human_action');
+    assert.equal(progress.reason, 'advisory_decision');
+    assert.equal(progress.decision, decision);
+    assert.deepEqual(progress.next, { role: 'human_reviewer', operation: 'ticket_review' });
+    assert.doesNotMatch(JSON.stringify(progress), /Advisory result only/);
     assert.equal(
       (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
       0,
@@ -352,7 +358,7 @@ it('rejects evidence directory redirects before provider send and validates --ch
   }
 });
 
-it('isolates a provider launch failure and keeps private diagnostics out of project health', async (t) => {
+it('isolates provider access loss and keeps private diagnostics out of project and ticket progress', async (t) => {
   const s = await setup(t);
   await s.enroll(s.f);
   const failed = await s.submit(s.f);
@@ -361,13 +367,17 @@ it('isolates a provider launch failure and keeps private diagnostics out of proj
   const successful = await s.submit(next);
   s.onReview(async (input) => {
     if (input.includes(failed.ticket.key))
-      throw new ReviewLaunchError({ code: 'ENOENT', message: 'private-provider-sentinel' });
+      throw new ReviewLaunchError({ code: 'EACCES', message: 'private-provider-sentinel' });
   });
   const host = await s.host();
   assert.deepEqual(await host.runOnce(), { projects: 2, issues: 1 });
   assert.equal((await s.f.read(failed.ticket.id)).ticket.status, 'in_review');
   assert.equal((await next.read(successful.ticket.id)).ticket.status, 'done');
   assert.equal((await s.adapters.storage.reviewDispatch!(s.f.project.id))!.issue, 'PROVIDER_UNAVAILABLE');
+  const progress = (await s.f.read(failed.ticket.id)).review_progress;
+  assert.equal(progress.state, 'unable_to_dispatch');
+  assert.equal(progress.reason, 'provider_unavailable');
+  assert.doesNotMatch(JSON.stringify(progress), /private-provider-sentinel/);
   assert.doesNotMatch(JSON.stringify(s.events), /private-provider-sentinel/);
 });
 
@@ -449,43 +459,154 @@ it('keeps actual provider launch failures bounded after pre-send admission succe
   );
 });
 
-it('keeps every enrollment heartbeat current while a provider review is pending', async (t) => {
+it('keeps two project heartbeats current without advancing a queued submission while another review is delayed', async (t) => {
   const s = await setup(t);
   await s.enroll(s.f);
-  await s.submit(s.f);
   const idle = await fixture(s.adapters);
   await s.enroll(idle);
+  const [delayed, waiting] = [s.f, idle].sort((a, b) => a.project.id.localeCompare(b.project.id));
+  const active = await s.submit(delayed!);
+  const queued = await s.submit(waiting!);
   const launched = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  s.onReview(async () => {
-    launched.resolve();
-    await release.promise;
+  s.onReview(async (input) => {
+    if (input.includes(active.ticket.key)) {
+      launched.resolve();
+      await release.promise;
+    }
   });
   let clock = Date.now();
-  const prior = await s.adapters.storage.reviewDispatch!(s.f.project.id);
+  const prior = await s.adapters.storage.reviewDispatch!(delayed!.project.id);
   await s.adapters.storage.heartbeatReviewDispatch!(
-    s.f.project.id,
+    delayed!.project.id,
     prior!.generation,
     new Date(clock).toISOString(),
     'PROVIDER_UNAVAILABLE',
   );
   Object.assign(s.dependencies, { now: () => clock });
-  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: clock });
   const host = await s.host();
   const running = host.runOnce();
   try {
     await launched.promise;
-    clock += 65_000;
-    t.mock.timers.tick(65_000);
-    await new Promise((resolve) => setImmediate(resolve));
+    const started = (await delayed!.read(active.ticket.id)).review_progress;
+    assert.equal(started.state, 'reviewing');
+    const before = (await waiting!.read(queued.ticket.id)).review_progress;
+    assert.equal(before.state, 'queued');
+    assert.equal(before.last_progress_at, null);
+    for (let tick = 0; tick < 13; tick++) {
+      clock += 5_000;
+      delayed!.clock.now = waiting!.clock.now = new Date(clock);
+      t.mock.timers.tick(5_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     for (const project of [s.f.project, idle.project]) {
       const health = await s.adapters.storage.reviewDispatch!(project.id);
       assert.equal(health!.heartbeat_at, new Date(clock).toISOString());
-      if (project.id === s.f.project.id) assert.equal(health!.issue, 'PROVIDER_UNAVAILABLE');
+      if (project.id === delayed!.project.id) assert.equal(health!.issue, 'PROVIDER_UNAVAILABLE');
     }
+    const during = (await delayed!.read(active.ticket.id)).review_progress;
+    assert.equal(during.state, 'reviewing');
+    assert.equal(during.last_progress_at, started.last_progress_at);
+    assert.deepEqual((await waiting!.read(queued.ticket.id)).review_progress, before);
   } finally {
     release.resolve();
     await running;
+  }
+  for (const [project, submitted] of [
+    [delayed!, active],
+    [waiting!, queued],
+  ] as const) {
+    const recorded = (await project.read(submitted.ticket.id)).review_progress;
+    assert.equal(recorded.state, 'recorded', JSON.stringify({ recorded, events: s.events }));
+    assert.equal(recorded.submission_id, submitted.submission.id);
+  }
+});
+
+it('reports paginated, native and unavailable evidence without sending it to a provider', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const native = await s.submit(s.f, [`execution:${s.f.project.id}:${s.f.project.id}:result`]);
+  const ambiguous = await s.submit(s.f, ['.review-evidence']);
+  const unavailable = await s.submit(s.f, ['.review-evidence/absent-parent/receipt.txt']);
+  const large = await s.f.ticket({ criteria: Array.from({ length: 50 }, (_, i) => `Check ${i}.`) });
+  const claim = (await s.f.call(s.f.worker.id, 'work_claim', {
+    ticket_id: large.id,
+    include_context: false,
+  })) as any;
+  const detail = await s.f.read(large.id);
+  await s.f.call(s.f.worker.id, 'ticket_submit', {
+    ticket_id: large.id,
+    claim_token: claim.claim.token,
+    expected_revision: detail.ticket.revision,
+    summary: 'Large evidence requires explicit pagination.',
+    evidence: detail.criteria.map((criterion: { id: string }) => ({
+      criterion_id: criterion.id,
+      result: 'pass',
+      summary: 'Check passed.',
+      references: Array.from({ length: 20 }, () => 'https://evidence.example/' + 'x'.repeat(1850)),
+    })),
+  });
+  const host = await s.host();
+  await host.runOnce();
+  assert.equal(s.launches(), 0);
+  for (const submitted of [ambiguous, unavailable]) {
+    const progress = (await s.f.read(submitted.ticket.id)).review_progress;
+    assert.equal(progress.state, 'awaiting_human_action');
+    assert.equal(progress.reason, 'evidence_ambiguous');
+    assert.equal(progress.next.operation, 'ticket_history');
+    assert.doesNotMatch(JSON.stringify(progress), /absent-parent|receipt.txt|https:\/\/evidence/);
+  }
+  const execution = (await s.f.read(native.ticket.id)).review_progress;
+  assert.equal(execution.reason, 'execution_evidence');
+  assert.equal(execution.next.operation, 'artifact_read');
+  const paged = (await s.f.read(large.id)).review_progress;
+  assert.equal(paged.reason, 'evidence_paged');
+  assert.equal(paged.next.operation, 'ticket_history');
+  assert.ok(paged.next.evidence_offset > 0 && paged.next.evidence_offset < 50);
+});
+
+it('retries a saved verdict after restart without a second provider and resolves a lost recording acknowledgement from storage', async (t) => {
+  for (const lostAcknowledgement of [false, true]) {
+    const s = await setup(t);
+    await s.enroll(s.f);
+    const pending = await s.submit(s.f);
+    let interrupted = false;
+    Object.assign(s.dependencies, {
+      createRuntime(env: NodeJS.ProcessEnv) {
+        const app = createRuntime(env);
+        const execute = app.execute.bind(app);
+        app.execute = async (actor, operation, input) => {
+          if (operation === 'ticket_review' && !interrupted) {
+            interrupted = true;
+            if (lostAcknowledgement) await execute(actor, operation, input);
+            throw Object.assign(new Error('private-recording-failure'), { code: 'RECORDING_TEST_FAILURE' });
+          }
+          return execute(actor, operation, input);
+        };
+        return app;
+      },
+    });
+    let host = await s.host();
+    await host.runOnce();
+    const progress = (await s.f.read(pending.ticket.id)).review_progress;
+    assert.equal(progress.state, lostAcknowledgement ? 'recorded' : 'unable_to_dispatch');
+    assert.equal(progress.reason, lostAcknowledgement ? 'review_recorded' : 'recording_failed');
+    assert.equal(progress.decision, 'approve');
+    assert.ok(progress.last_progress_at);
+    assert.doesNotMatch(JSON.stringify(progress), /private-recording-failure/);
+    assert.equal(s.launches(), 1);
+    await host.close();
+    host = await s.host();
+    await host.runOnce();
+    assert.equal(s.launches(), 1);
+    const recorded = (await s.f.read(pending.ticket.id)).review_progress;
+    assert.equal(recorded.state, 'recorded');
+    assert.equal(recorded.submission_id, pending.submission.id);
+    assert.equal(
+      (await s.adapters.storage.find('reviews', { where: { submission_id: pending.submission.id } })).length,
+      1,
+    );
   }
 });
 

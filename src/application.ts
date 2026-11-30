@@ -63,6 +63,7 @@ import {
 } from './result-schemas.js';
 import { inspectMemory } from './memory.js';
 import { effectiveReviewRoute } from './review-route.js';
+import { reviewProgressView } from './review-progress.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
 import { serializeSuccessEnvelope } from './envelope.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
@@ -4979,6 +4980,57 @@ export class Application {
         throw new DomainError('UNKNOWN_OPERATION', 'Unknown mutation.');
     }
   }
+  private async pendingReviewProgress(reader: Reader, project: Project, ticket: Ticket, at: string) {
+    if (!reader.reviewProgress || project.policy === 'self') return;
+    const [submission] = await reader.find('submissions', {
+      where: { project_id: project.id, ticket_id: ticket.id },
+      order: [
+        { field: 'ticket_revision', direction: 'desc' },
+        { field: 'id', direction: 'desc' },
+      ],
+      limit: 1,
+    });
+    if (!submission || submission.requirements_revision !== ticket.requirements_revision) return;
+    const [progress, enrollment, watchers, reviews] = await Promise.all([
+      reader.reviewProgress(project.id, ticket.id),
+      reader.reviewDispatch?.(project.id) ?? null,
+      reader.reviewWatchers?.(project.id) ?? [],
+      reader.find('reviews', {
+        where: { project_id: project.id, ticket_id: ticket.id, submission_id: submission.id },
+        order: [
+          { field: 'ticket_revision', direction: 'desc' },
+          { field: 'id', direction: 'desc' },
+        ],
+        limit: 1,
+      }),
+    ]);
+    let eligible = true;
+    if (enrollment?.after_event_seq) {
+      const [event] = await reader.find('events', {
+        where: {
+          project_id: project.id,
+          entity_id: ticket.id,
+          type: 'ticket.submitted',
+          seq: { gt: enrollment.after_event_seq },
+        },
+        order: [{ field: 'seq', direction: 'desc' }],
+        limit: 1,
+      });
+      eligible = event?.data.submission_id === submission.id;
+    }
+    return reviewProgressView({
+      project,
+      ticket,
+      submission,
+      progress,
+      enrollment,
+      watchers,
+      review: reviews[0] ?? null,
+      eligible,
+      now: Date.parse(at),
+      route: effectiveReviewRoute(project, enrollment, watchers, Date.parse(at)),
+    });
+  }
   private async details(
     reader: Reader,
     project: Project,
@@ -4987,7 +5039,7 @@ export class Application {
     at = this.timestamp(),
   ) {
     const projectId = project.id;
-    const [criteria, links, claim, blockers, githubEvidence] = await Promise.all([
+    const [criteria, links, claim, blockers, githubEvidence, reviewProgress] = await Promise.all([
       reader.find('criteria', {
         where: { project_id: projectId, ticket_id: ticket.id },
         order: [{ field: 'position', direction: 'asc' }],
@@ -4996,12 +5048,14 @@ export class Application {
       reader.get('claims', ticket.id),
       this.blockers(reader, ticket),
       this.githubEvidence(reader, ticket),
+      this.pendingReviewProgress(reader, project, ticket, at),
     ]);
     const executionHints = this.executionHints(project, ticket);
     return {
       ticket,
       ...(executionHints ? { effective_execution_hints: executionHints } : {}),
       ...(githubEvidence ? { github_evidence: githubEvidence } : {}),
+      ...(reviewProgress ? { review_progress: reviewProgress } : {}),
       criteria,
       links,
       claim: claim
@@ -6341,6 +6395,7 @@ export class Application {
       completionBlockers,
       claim: detail.claim,
       github_evidence: detail.github_evidence,
+      review_progress: detail.review_progress,
       checkpoint,
       prior_checkpoints: checkpoints.slice(1),
       executions,
@@ -6409,6 +6464,7 @@ export class Application {
       not_modified: false,
       ticket: reviewer ? { ...ticket, execution_hints: undefined } : ticket,
       ...(reviewer ? { review_blockers: reviewBlockers } : {}),
+      ...(detail.review_progress ? { review_progress: detail.review_progress } : {}),
       ...(!reviewer && detail.effective_execution_hints
         ? { effective_execution_hints: detail.effective_execution_hints }
         : {}),

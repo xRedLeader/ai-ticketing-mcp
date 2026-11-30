@@ -23,7 +23,10 @@ import {
   type ReviewDispatch,
   type ReviewWatcher,
   type ReviewWatcherObservation,
+  type ReviewProgressRecord,
+  type ReviewProgressObservation,
 } from '../contracts.js';
+import { observeReviewProgress as persistReviewProgress, reviewProgressColumns } from '../review-progress.js';
 import { MAX_INDEX_JOB_ATTEMPTS } from './index-job-policy.js';
 import { artifactPinSql } from './artifact-pins.js';
 import { milestoneProgress, milestoneProgressSql } from './milestones.js';
@@ -419,6 +422,25 @@ function repository(db: Executor): Transaction {
     return `"${key}"`;
   };
   return {
+    async reviewProgress(projectId, ticketId) {
+      const row = (
+        await db.query('SELECT * FROM review_progress WHERE project_id=$1 AND ticket_id=$2', [
+          projectId,
+          ticketId,
+        ])
+      ).rows[0];
+      return row ? (decode(row) as unknown as ReviewProgressRecord) : null;
+    },
+    async setReviewProgress(progress) {
+      await db.query(
+        `INSERT INTO review_progress(${reviewProgressColumns.join(',')}) VALUES(${reviewProgressColumns.map((_, index) => '$' + (index + 1)).join(',')})
+        ON CONFLICT(project_id,ticket_id) DO UPDATE SET ${reviewProgressColumns
+          .filter((name) => !['project_id', 'ticket_id'].includes(name))
+          .map((name) => `${name}=excluded.${name}`)
+          .join(',')}`,
+        reviewProgressColumns.map((name) => progress[name]),
+      );
+    },
     async reviewWatchers(projectId) {
       return (
         await db.query('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
@@ -775,6 +797,12 @@ function repository(db: Executor): Transaction {
 const snapshotClients = new WeakMap<Reader, { pool: pg.Pool; client: pg.PoolClient }>();
 
 export class PostgresStorage implements StorageAdapter {
+  reviewProgress(projectId: string, ticketId: string) {
+    return this.reader.reviewProgress!(projectId, ticketId);
+  }
+  observeReviewProgress(observation: ReviewProgressObservation) {
+    return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
+  }
   reviewWatchers(projectId: string) {
     return this.reader.reviewWatchers!(projectId);
   }
@@ -897,6 +925,7 @@ export class PostgresStorage implements StorageAdapter {
         reviewDispatches,
         pendingReviewCount,
         reviewWatchers,
+        reviewProgress,
       } = repository(client);
       const reader = {
         get,
@@ -909,6 +938,7 @@ export class PostgresStorage implements StorageAdapter {
         reviewDispatches,
         pendingReviewCount,
         reviewWatchers,
+        reviewProgress,
       };
       snapshotClients.set(reader, { pool: this.pool, client });
       let result: T;

@@ -127,6 +127,7 @@ export async function scanReviews({
   review,
   bindingReviews = false,
   enrollmentGeneration = null,
+  watcherInstanceId = null,
   eligibleSubmission = async () => true,
   authorize = async () => {},
   reportPending = () => {},
@@ -195,17 +196,71 @@ export async function scanReviews({
       items: [submission],
       next_evidence_offset: nextEvidence,
     } = await latest();
-    if (!submission || nextEvidence !== undefined || submission.actor_id === reviewerId) {
+    if (!submission) {
       reportPending({ ticket: item.key, code: 'REVIEW_EVIDENCE_INCOMPLETE' });
       continue;
     }
     if (!(await eligibleSubmission(submission))) continue;
+    let progressRevision = item.revision;
+    let progressAttempt = null;
+    const progress = async (state, reason, fields = {}) => {
+      if (!watcherInstanceId || !app.storage?.observeReviewProgress) return true;
+      try {
+        return await app.storage.observeReviewProgress({
+          project_id: projectId,
+          ticket_id: item.id,
+          submission_id: submission.id,
+          requirements_revision: submission.requirements_revision,
+          ticket_revision: progressRevision,
+          source: enrollmentGeneration === null ? 'standalone' : 'shared',
+          instance_id: watcherInstanceId,
+          reviewer_id: reviewerId,
+          generation: enrollmentGeneration,
+          attempt_id: progressAttempt,
+          state,
+          reason,
+          observed_at: new Date(now()).toISOString(),
+          progress_at: new Date(now()).toISOString(),
+          lease_expires_at: null,
+          decision: null,
+          review_id: null,
+          evidence_offset: null,
+          ...fields,
+        });
+      } catch {
+        report('review_progress_unavailable', { submission: submission.id });
+        return false;
+      }
+    };
+    const observedAt = (type, attemptId) => {
+      try {
+        const row = db
+          .prepare(
+            `SELECT observation FROM review_observations WHERE submission_id=? AND requirements_revision=?
+          AND json_extract(observation,'$.type')=? AND json_extract(observation,'$.attempt_id') IS ? ORDER BY rowid DESC LIMIT 1`,
+          )
+          .get(submission.id, submission.requirements_revision, type, attemptId);
+        return row ? new Date(JSON.parse(row.observation).at_ms).toISOString() : null;
+      } catch {
+        return null;
+      }
+    };
+    if (nextEvidence !== undefined || submission.actor_id === reviewerId) {
+      await progress(
+        'awaiting_human_action',
+        nextEvidence !== undefined ? 'evidence_paged' : 'reviewer_conflict',
+        { evidence_offset: nextEvidence ?? null },
+      );
+      reportPending({ ticket: item.key, code: 'REVIEW_EVIDENCE_INCOMPLETE' });
+      continue;
+    }
     if (
       submission.evidence.some(({ references }) =>
         references.some((reference) => reference.startsWith('execution:')),
       )
     ) {
       reportPending({ ticket: item.key, code: 'REVIEW_NATIVE_EXECUTION' });
+      await progress('awaiting_human_action', 'execution_evidence');
       continue;
     }
     const id = submission.id;
@@ -249,8 +304,42 @@ export async function scanReviews({
         `${previous.attempt_id}:interrupted`,
       );
     if (previous && previous.state !== 'decision' && !previous.retryable) {
-      if (previous.state === 'failed')
+      progressAttempt = previous.attempt_id;
+      if (previous.state === 'failed') {
+        await progress(
+          previous.failure_code === 'REVIEW_EVIDENCE_INCOMPLETE'
+            ? 'awaiting_human_action'
+            : 'unable_to_dispatch',
+          previous.failure_code === 'REVIEW_EVIDENCE_INCOMPLETE'
+            ? 'evidence_ambiguous'
+            : transientLaunchCodes.has(previous.failure_code)
+              ? 'provider_unavailable'
+              : 'review_failed',
+          { progress_at: observedAt('attempt_failed', previous.attempt_id) },
+        );
         reportPending({ ticket: item.key, code: previous.failure_code ?? 'REVIEW_MANUAL_REQUIRED' });
+      } else if (previous.state === 'finished' && previous.decision) {
+        let verdict;
+        try {
+          verdict = JSON.parse(previous.decision).decision;
+        } catch {
+          /* Legacy ledger metadata may be incomplete. */
+        }
+        await progress(
+          ['approve', 'request_changes'].includes(verdict) ? 'awaiting_human_action' : 'unable_to_dispatch',
+          ['approve', 'request_changes'].includes(verdict) ? 'advisory_decision' : 'progress_unavailable',
+          {
+            decision: ['approve', 'request_changes'].includes(verdict) ? verdict : null,
+            progress_at: observedAt('recommended', previous.attempt_id),
+          },
+        );
+      } else if (previous.state === 'started') {
+        const known = await app.storage?.reviewProgress?.(projectId, item.id);
+        if (known?.instance_id !== watcherInstanceId || known.attempt_id !== previous.attempt_id)
+          await progress('unable_to_dispatch', 'review_interrupted', {
+            progress_at: observedAt('attempt_started', previous.attempt_id),
+          });
+      }
       continue;
     }
     if (previous?.attempts >= maxAttempts && previous.state !== 'decision') {
@@ -264,10 +353,15 @@ export async function scanReviews({
         });
       }
       reportPending({ ticket: item.key, code: previous.failure_code ?? 'REVIEW_INTERRUPTED' });
+      progressAttempt = previous.attempt_id;
+      await progress('unable_to_dispatch', 'review_interrupted', {
+        progress_at: observedAt('attempt_started', previous.attempt_id),
+      });
       continue;
     }
     const detail = await execute('ticket_get', ticketInput);
     const { ticket } = detail;
+    progressRevision = ticket.revision;
     if (bindingReviews && ticket.revision !== revision) continue;
     if (ticket.status !== 'in_review' || ticket.requirements_revision !== submission.requirements_revision)
       continue;
@@ -279,6 +373,11 @@ export async function scanReviews({
     if (previous?.state === 'decision') {
       encoded = previous.decision;
       decision = JSON.parse(encoded);
+      progressAttempt = previous.attempt_id;
+      await progress('queued', 'verdict_saved', {
+        decision: decision.decision,
+        progress_at: observedAt('recommended', previous.attempt_id),
+      });
     } else {
       if ((await latest()).items[0]?.id !== submission.id) continue;
       const claimedAt = now();
@@ -295,6 +394,7 @@ export async function scanReviews({
       });
       if (!acquired) continue;
       const attempt = acquired.attempts;
+      progressAttempt = attemptId;
       observe(
         'attempt_started',
         { attempt_id: attemptId, attempt_number: attempt, binding: bindingReviews },
@@ -306,10 +406,20 @@ export async function scanReviews({
         observe(type, { ...fields, attempt_id: attemptId }, `${attemptId}:${type}`);
       };
       report('started', { ticket: ticket.key, submission: submission.id, attempt });
+      const progressStarted = new Date(claimedAt).toISOString();
+      let progressPulse = Promise.resolve();
       const heartbeat = setInterval(() => {
         const time = now();
         try {
-          renew.run({ id, attemptId, now: time, expires: time + reviewLeaseMs });
+          if (renew.run({ id, attemptId, now: time, expires: time + reviewLeaseMs }).changes)
+            progressPulse = progressPulse
+              .then(() =>
+                progress('reviewing', 'review_started', {
+                  progress_at: progressStarted,
+                  lease_expires_at: new Date(time + reviewLeaseMs).toISOString(),
+                }),
+              )
+              .catch(() => report('review_progress_unavailable', { submission: id }));
         } catch (error) {
           report('lease_renew_failed', {
             ticket: ticket.key,
@@ -322,6 +432,17 @@ export async function scanReviews({
       try {
         if (!(await stillAssigned()))
           throw Object.assign(new Error('Review authority changed.'), { code: 'REVIEW_DISPATCH_REVOKED' });
+        if (
+          !(await progress('reviewing', 'review_started', {
+            begin_attempt: true,
+            progress_at: progressStarted,
+            lease_expires_at: new Date(claimedAt + reviewLeaseMs).toISOString(),
+          }))
+        )
+          throw new ReviewLaunchError({
+            code: 'EAGAIN',
+            message: 'Review progress is temporarily unavailable.',
+          });
         decision = await review({ detail, submission, observe: observeProvider });
         if (
           !['approve', 'request_changes'].includes(decision?.decision) ||
@@ -350,6 +471,14 @@ export async function scanReviews({
               attempt < maxAttempts
             ? now() + scanIntervalMs * attempt
             : null;
+        await progress(
+          error?.code === 'REVIEW_EVIDENCE_INCOMPLETE' ? 'awaiting_human_action' : 'unable_to_dispatch',
+          error?.code === 'REVIEW_EVIDENCE_INCOMPLETE'
+            ? 'evidence_ambiguous'
+            : transientLaunchCodes.has(error?.code)
+              ? 'provider_unavailable'
+              : 'review_failed',
+        );
         if (
           !settle.run({
             id,
@@ -374,6 +503,7 @@ export async function scanReviews({
         continue;
       } finally {
         clearInterval(heartbeat);
+        await progressPulse;
       }
       encoded = JSON.stringify(decision);
       observe(
@@ -394,8 +524,10 @@ export async function scanReviews({
         }).changes
       ) {
         report('lease_lost', { ticket: ticket.key, submission: id, attempt });
+        await progress('unable_to_dispatch', 'review_interrupted');
         continue;
       }
+      await progress('queued', 'verdict_saved', { decision: decision.decision });
     }
 
     const { ticket: current } = await execute('ticket_get', ticketInput);
@@ -420,6 +552,10 @@ export async function scanReviews({
         generation: enrollmentGeneration,
       });
     if (!bindingReviews && (enrollmentGeneration !== null || decision.decision === 'approve')) {
+      await progress('awaiting_human_action', 'advisory_decision', {
+        decision: decision.decision,
+        progress_at: observedAt('recommended', progressAttempt),
+      });
       if (finishDecision(encoded).changes)
         report('approval_required', { ticket: ticket.key, submission: id });
       continue;
@@ -446,9 +582,16 @@ export async function scanReviews({
           `review:${result.review.id}`,
         );
       finishDecision(null);
+      if (result?.review?.id)
+        await progress('recorded', 'review_recorded', {
+          decision: decision.decision,
+          review_id: result.review.id,
+          ticket_revision: result.ticket?.revision ?? progressRevision,
+        });
       report('recorded', { ticket: ticket.key, submission: submission.id, decision: decision.decision });
     } catch (error) {
       report('record_failed', { ticket: ticket.key, submission: submission.id, code: error.code ?? 'ERROR' });
+      await progress('unable_to_dispatch', 'recording_failed', { decision: decision.decision });
     }
   }
 }
@@ -776,7 +919,8 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
         ? 'PROVIDER_UNAVAILABLE'
         : 'REVIEW_FAILED';
   const report = (event, data = {}) => {
-    if (event === 'review_failed') issue = pendingIssue(data.code);
+    if (event === 'review_progress_unavailable') issue = 'REVIEW_DISPATCH_ERROR';
+    if (event === 'review_failed' && issue !== 'REVIEW_DISPATCH_ERROR') issue = pendingIssue(data.code);
     if (event === 'record_failed') issue = 'RECORD_FAILED';
     output(event, data);
   };
@@ -837,6 +981,7 @@ export async function main(args = process.argv.slice(2), dependencies = {}) {
           app,
           db,
           now,
+          watcherInstanceId: instanceId,
           report,
           reportPending: ({ code }) => {
             issue ??= pendingIssue(code);

@@ -127,6 +127,7 @@ async function setup(t: TestContext, bindingReviews = true) {
     pending,
     ticket,
     events,
+    dependencies,
     readRoute,
     launches: () => launches,
     failNextTerminal: () => {
@@ -191,12 +192,18 @@ for (const [name, binding, decision, status] of [
       assert.equal(route.authority, binding ? 'binding' : 'advisory');
       assert.equal(route.request_changes, binding ? undefined : 'binding');
       assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.active, true);
+      const progress = (await s.f.read(s.ticket.id)).review_progress;
+      assert.equal(progress.state, 'reviewing');
+      assert.equal(progress.submission_id, s.pending.submission.id);
       assert.ok(!JSON.stringify(route).includes(s.configPath));
     });
     await s.run();
     assert.equal(s.launches(), 1);
     assert.equal((await s.readRoute()).health, 'offline');
     assert.equal((await s.f.read(s.ticket.id)).ticket.status, status);
+    const progress = (await s.f.read(s.ticket.id)).review_progress;
+    assert.equal(progress.state, status === 'in_review' ? 'awaiting_human_action' : 'recorded');
+    assert.equal(progress.decision, decision);
     assert.equal(
       (await s.adapters.storage.find('reviews', { where: { submission_id: s.pending.submission.id } }))
         .length,
@@ -204,6 +211,22 @@ for (const [name, binding, decision, status] of [
     );
   });
 }
+
+it('standalone metadata persistence failure stops provider dispatch and reports a safe dispatch issue', async (t) => {
+  const s = await setup(t);
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    app.storage.observeReviewProgress = async () => {
+      throw new Error('private-metadata-failure');
+    };
+    return app;
+  };
+  await s.run();
+  assert.equal(s.launches(), 0);
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.issue, 'REVIEW_DISPATCH_ERROR');
+  assert.doesNotMatch(JSON.stringify(s.events), /private-metadata-failure/);
+});
 
 it('explicit standalone disabled is observable without sign-in or provider calls', async (t) => {
   const s = await setup(t);

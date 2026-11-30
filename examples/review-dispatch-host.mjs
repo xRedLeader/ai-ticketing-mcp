@@ -314,6 +314,7 @@ export async function createReviewHost(input, dependencies = {}) {
               projectId: enrollment.project_id,
               reviewerId: enrollment.reviewer_id,
               enrollmentGeneration: enrollment.generation,
+              watcherInstanceId: instanceId,
               bindingReviews: enrollment.authority === 'binding',
               async eligibleSubmission(submission) {
                 if (!enrollment.after_event_seq) return true;
@@ -394,9 +395,11 @@ export async function createReviewHost(input, dependencies = {}) {
                 const code =
                   event === 'review_failed'
                     ? reviewIssue(data.code)
-                    : event === 'record_failed'
-                      ? 'RECORD_FAILED'
-                      : undefined;
+                    : event === 'review_progress_unavailable'
+                      ? 'REVIEW_DISPATCH_ERROR'
+                      : event === 'record_failed'
+                        ? 'RECORD_FAILED'
+                        : undefined;
                 observedIssue ??= code ?? null;
                 report(event, {
                   project: enrollment.project_id,

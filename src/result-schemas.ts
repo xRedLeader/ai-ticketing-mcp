@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { artifactResultSchema } from './execution-artifacts.js';
 import { clientSelectionSchema } from './client-capabilities.js';
 import type { Operation } from './schemas.js';
+import { reviewProgressSchema } from './review-progress.js';
 const id = z.string(),
   timestamp = z.string(),
   json = z.json();
@@ -412,6 +413,7 @@ const context = z.discriminatedUnion('not_modified', [
     blockers: z.array(blocker),
     completion_blockers: z.array(blocker),
     review_blockers: z.array(blocker).optional(),
+    review_progress: reviewProgressSchema.optional(),
     dependencies: z.array(link.extend({ ticket: ticketSummary.nullable() })),
     claim: visibleClaim,
     untrusted_content_notice: z.string(),
@@ -858,6 +860,7 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
   ticket_update: ticketReceipt,
   ticket_transition: ticketReceipt,
   ticket_get: z.object({
+    review_progress: reviewProgressSchema.optional(),
     milestone_id: id.nullable().optional(),
     ticket,
     source_idea: ideaTicket.optional(),

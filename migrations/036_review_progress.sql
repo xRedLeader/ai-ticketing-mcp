@@ -1,0 +1,22 @@
+CREATE TABLE review_progress (
+project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ticket_id UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+submission_id UUID NOT NULL REFERENCES submissions(id),
+requirements_revision INTEGER NOT NULL CHECK(requirements_revision>0),
+ticket_revision INTEGER NOT NULL CHECK(ticket_revision>0),
+source TEXT NOT NULL CHECK(source IN ('shared','standalone')),
+instance_id UUID NOT NULL,
+reviewer_id UUID NOT NULL REFERENCES actors(id),
+generation UUID,
+attempt_id UUID,
+state TEXT NOT NULL CHECK(state IN ('queued','reviewing','awaiting_human_action','unable_to_dispatch','recorded')),
+reason TEXT NOT NULL,
+observed_at TIMESTAMPTZ NOT NULL,
+progress_at TIMESTAMPTZ,
+lease_expires_at TIMESTAMPTZ,
+decision TEXT CHECK(decision IN ('approve','request_changes')),
+review_id UUID REFERENCES reviews(id),
+  evidence_offset INTEGER CHECK(evidence_offset BETWEEN 0 AND 50),
+PRIMARY KEY(project_id,ticket_id),
+FOREIGN KEY(project_id,source) REFERENCES review_watchers(project_id,source)
+);
