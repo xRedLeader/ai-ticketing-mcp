@@ -274,7 +274,7 @@ for (const [name, binding, decision, status] of [
   });
 }
 
-it('standalone metadata persistence failure stops provider dispatch and reports a safe dispatch issue', async (t) => {
+it('standalone progress persistence failure permits an authorized send and reports a safe dispatch issue', async (t) => {
   const s = await setup(t);
   s.dependencies.createRuntime = (env) => {
     const app = createRuntime(env);
@@ -284,10 +284,23 @@ it('standalone metadata persistence failure stops provider dispatch and reports 
     return app;
   };
   await s.run();
-  assert.equal(s.launches(), 0);
-  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'in_review');
+  assert.equal(s.launches(), 1);
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
   assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.issue, 'REVIEW_DISPATCH_ERROR');
   assert.doesNotMatch(JSON.stringify(s.events), /private-metadata-failure/);
+});
+
+it('standalone refused provider admission prevents a send even when progress persistence succeeds', async (t) => {
+  const s = await setup(t);
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    app.beginReviewProvider = async () => false;
+    return app;
+  };
+  await s.run();
+  assert.equal(s.launches(), 0);
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.issue, 'REVIEW_WATCHER_BUSY');
 });
 
 it('explicit standalone disabled is observable without sign-in or provider calls', async (t) => {

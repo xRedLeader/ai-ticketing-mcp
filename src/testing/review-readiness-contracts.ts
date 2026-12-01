@@ -14,6 +14,66 @@ const consent = {
   review_backlog: 'include_pending',
 };
 export function registerReviewReadinessContractTests(name: string, factory: () => Promise<ContractAdapters>) {
+  it(`${name}: inactive and unrelated targets cannot crowd current reviewer candidates out of bounded reads`, async () => {
+    const a = await factory();
+    try {
+      await a.storage.migrate();
+      const f = await fixture(a);
+      await f.call(f.admin.id, 'member_set', { actor_id: f.other.id, role: 'verifier' });
+      await f.call(f.admin.id, 'project_update', {
+        expected_revision: f.project.revision,
+        reviewer_actor_id: f.other.id,
+      });
+      const current: ReviewHostTarget = {
+        target: 'z-live',
+        reviewer_id: f.other.id,
+        instance_id: randomUUID(),
+        scope: 'a'.repeat(64),
+        provision_workspaces: false,
+        state: 'online',
+        observed_at: f.clock.now.toISOString(),
+      };
+      for (let i = 0; i < 102; i++) {
+        const old = {
+          ...current,
+          target: `a${String(i).padStart(3, '0')}`,
+          reviewer_id: i % 2 ? f.worker.id : f.other.id,
+        };
+        await a.storage.publishReviewTarget!(old);
+        await a.storage.recordReviewTargetCheck!({
+          project_id: f.project.id,
+          target: old.target,
+          generation: null,
+          instance_id: old.instance_id,
+          scope: old.scope,
+          checked_at: old.observed_at,
+          issue: 'EVIDENCE_UNAVAILABLE',
+        });
+        if (i % 2 === 0) await a.storage.publishReviewTarget!({ ...old, state: 'offline' });
+      }
+      await a.storage.publishReviewTarget!(current);
+      await a.storage.recordReviewTargetCheck!({
+        project_id: f.project.id,
+        target: current.target,
+        generation: null,
+        instance_id: current.instance_id,
+        scope: current.scope,
+        checked_at: current.observed_at,
+        issue: null,
+      });
+      const result = (await f.app.execute(f.admin.id, 'project_dispatcher_status', {
+        project_id: f.project.id,
+      })) as any;
+      assert.equal(result.targets.length, 1);
+      assert.equal(result.targets[0].target, current.target);
+      const targets = await a.storage.reviewTargets!(f.other.id, null, f.clock.now.getTime());
+      assert.equal(targets.length, 101);
+      assert.equal(targets[0]!.target, current.target);
+      assert.equal((await a.storage.reviewTargetChecks!(f.project.id, [current.target])).length, 1);
+    } finally {
+      await a.dispose?.();
+    }
+  });
   it(`${name}: readiness requires current host scope and generation, with safe role-specific recovery`, async () => {
     const a = await factory();
     try {

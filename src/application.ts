@@ -5269,9 +5269,14 @@ export class Application {
         const member = await reader.get('members', `${project.id}:${actor.id}`);
         const admin = actor.system_admin || member?.role === 'admin';
         const enrollment = (await reader.reviewDispatch?.(project.id)) ?? null;
-        const targets = (await reader.reviewTargets?.()) ?? [];
-        const checks = (await reader.reviewTargetChecks?.(project.id)) ?? [];
         const now = this.now().getTime();
+        const targets =
+          (await reader.reviewTargets?.(project.reviewer_actor_id, enrollment?.target, now)) ?? [];
+        const checks =
+          (await reader.reviewTargetChecks?.(
+            project.id,
+            targets.map((row) => row.target),
+          )) ?? [];
         return {
           project_id: project.id,
           readiness: reviewReadiness(project, enrollment, targets, checks, now, admin),

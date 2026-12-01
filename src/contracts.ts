@@ -767,8 +767,12 @@ export interface Query<T> {
 }
 export interface Reader {
   reviewProgress?(projectId: string, ticketId: string): Promise<ReviewProgressRecord | null>;
-  reviewTargets?(): Promise<ReviewHostTarget[]>;
-  reviewTargetChecks?(projectId: string): Promise<ReviewTargetCheck[]>;
+  reviewTargets?(
+    reviewerId?: string | null,
+    target?: string | null,
+    now?: number,
+  ): Promise<ReviewHostTarget[]>;
+  reviewTargetChecks?(projectId: string, targets?: string[]): Promise<ReviewTargetCheck[]>;
   reviewWatchers?(projectId: string): Promise<ReviewWatcher[]>;
   pendingReviewCount?(projectId: string): Promise<number>;
   reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
@@ -804,7 +808,7 @@ export interface Reader {
 }
 export interface Transaction extends Reader {
   setReviewProgress?(progress: ReviewProgressRecord): Promise<void>;
-  setReviewTarget?(target: ReviewHostTarget): Promise<void>;
+  setReviewTarget?(target: ReviewHostTarget, heartbeat?: boolean): Promise<void>;
   setReviewTargetCheck?(check: ReviewTargetCheck): Promise<void>;
   setReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** null/null disables; an unchanged association preserves generation and health. */
@@ -834,6 +838,8 @@ export interface StorageAdapter extends Reader {
   /** False when the observed submission, route or attempt has already been replaced. */
   observeReviewProgress?(observation: ReviewProgressObservation): Promise<boolean>;
   publishReviewTarget?(target: ReviewHostTarget): Promise<void>;
+  /** Refresh only the current online owner, without renewing path checks. */
+  heartbeatReviewTarget?(target: ReviewHostTarget): Promise<void>;
   recordReviewTargetCheck?(check: ReviewTargetCheck): Promise<void>;
   observeReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** False when enrollment changed or was disabled before this host update. */

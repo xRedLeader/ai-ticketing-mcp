@@ -338,6 +338,14 @@ export async function createReviewHost(input, dependencies = {}) {
       let pulse = Promise.resolve();
       const beat = (selected = states) => {
         pulse = pulse.then(async () => {
+          for (const alias of Object.keys(config.targets)) {
+            try {
+              // A liveness pulse cannot take another host's target or refresh its path checks.
+              await catalog.storage.heartbeatReviewTarget?.(targetObservation(alias));
+            } catch {
+              report('target_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+            }
+          }
           await Promise.all(
             selected.map(async (state) => {
               try {
@@ -554,31 +562,42 @@ export async function createReviewHost(input, dependencies = {}) {
       if (active) throw new Error('Wait for the active scan before closing the review host.');
       if (!closed) {
         closed = true;
-        if (publishedTargets)
-          for (const alias of Object.keys(config.targets))
-            await catalog.storage.publishReviewTarget?.(targetObservation(alias, 'offline'));
-        const closing = new Map(observed);
-        for (const [projectId, operation] of operations) closing.set(projectId, operation.enrollment);
-        for (const enrollment of closing.values()) {
+        try {
+          if (publishedTargets)
+            for (const alias of Object.keys(config.targets)) {
+              try {
+                await catalog.storage.publishReviewTarget?.(targetObservation(alias, 'offline'));
+              } catch {
+                report('target_observation_failed', { code: 'REVIEW_DISPATCH_ERROR' });
+              }
+            }
+          const closing = new Map(observed);
+          for (const [projectId, operation] of operations) closing.set(projectId, operation.enrollment);
+          for (const enrollment of closing.values()) {
+            try {
+              const operation = operations.get(enrollment.project_id);
+              await catalog.storage.observeReviewWatcher?.(
+                observation(
+                  enrollment,
+                  'offline',
+                  false,
+                  operation?.generation === enrollment.generation ? operation.id : undefined,
+                ),
+              );
+            } catch {
+              report('watcher_observation_failed', {
+                project: enrollment.project_id,
+                code: 'REVIEW_DISPATCH_ERROR',
+              });
+            }
+          }
+        } finally {
           try {
-            const operation = operations.get(enrollment.project_id);
-            await catalog.storage.observeReviewWatcher?.(
-              observation(
-                enrollment,
-                'offline',
-                false,
-                operation?.generation === enrollment.generation ? operation.id : undefined,
-              ),
-            );
-          } catch {
-            report('watcher_observation_failed', {
-              project: enrollment.project_id,
-              code: 'REVIEW_DISPATCH_ERROR',
-            });
+            db.close();
+          } finally {
+            await closeApp(catalog);
           }
         }
-        db.close();
-        await closeApp(catalog);
       }
     },
   };

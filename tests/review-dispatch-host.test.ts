@@ -263,6 +263,180 @@ it('human-signoff advisory routes send approved evidence but neither verdict cha
   assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
 });
 
+it('re-enrollment after a backward clock jump reaches provider admission despite stale progress', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  const project = (await s.adapters.storage.get('projects', s.f.project.id))!;
+  const advisory = async () =>
+    explicitReviewRoute((name, args) => s.f.app.execute(s.f.admin.id, name, args), {
+      project_id: project.id,
+      policy: 'human',
+      review_dispatch: 'automatic',
+      dispatch_target: 'local',
+      review_authority: 'advisory',
+    });
+  await s.f.call(s.f.admin.id, 'project_update', {
+    ...(await advisory()),
+    expected_revision: project.revision,
+    policy: 'human',
+  });
+  let clock = s.f.clock.now.getTime();
+  Object.assign(s.dependencies, { now: () => clock });
+  const host = await s.host();
+  await host.runOnce();
+  assert.equal(s.launches(), 1);
+  clock += 10_000;
+  s.f.clock.now = new Date(clock);
+  await s.f.call(s.f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+  const registration = await advisory();
+  delete registration.policy;
+  await s.f.call(s.f.admin.id, 'project_dispatcher_register', registration);
+  clock -= 120_000;
+  s.f.clock.now = new Date(clock);
+  for (let scan = 0; scan < 4; scan++) {
+    await host.runOnce();
+    clock += 5_000;
+    s.f.clock.now = new Date(clock);
+  }
+  assert.equal(s.launches(), 2);
+  const ledger = new DatabaseSync(s.config.ledger, { readOnly: true });
+  try {
+    assert.equal(
+      ledger.prepare('SELECT attempts FROM review_dispatch WHERE submission_id=?').get(pending.submission.id)!
+        .attempts,
+      1,
+    );
+  } finally {
+    ledger.close();
+  }
+  assert.equal((await s.f.read(pending.ticket.id)).review_progress.reason, 'advisory_decision');
+  const status = (await s.f.app.execute(s.f.admin.id, 'project_dispatcher_status', {
+    project_id: project.id,
+  })) as any;
+  assert.equal(status.readiness.status, 'ready');
+});
+
+it('optional progress write failures do not block an authorized provider call', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const pending = await s.submit(s.f);
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    app.storage.observeReviewProgress = async () => {
+      throw new Error('private-progress-failure');
+    };
+    return app;
+  };
+  const host = await s.host();
+  await host.runOnce();
+  assert.equal(s.launches(), 1);
+  assert.equal((await s.f.read(pending.ticket.id)).ticket.status, 'done');
+  assert.ok(s.events.some((row) => row.event === 'review_progress_unavailable'));
+  assert.doesNotMatch(JSON.stringify(s.events), /private-progress-failure/);
+});
+
+it('renews only owned target liveness during a long call without refreshing path readiness', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  await s.submit(s.f);
+  let clock = s.f.clock.now.getTime();
+  Object.assign(s.dependencies, { now: () => clock });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  s.onReview(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const host = await s.host();
+  const competitorHost = await s.host();
+  const running = host.runOnce();
+  const status = () =>
+    s.f.app.execute(s.f.admin.id, 'project_dispatcher_status', {
+      project_id: s.f.project.id,
+    }) as Promise<any>;
+  try {
+    await entered.promise;
+    const first = (await s.adapters.storage.reviewTargets!())[0]!;
+    const check = (await s.adapters.storage.reviewTargetChecks!(s.f.project.id))[0]!;
+    clock += 61_000;
+    s.f.clock.now = new Date(clock);
+    t.mock.timers.tick(5_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal((await s.adapters.storage.reviewTargets!())[0]!.observed_at, new Date(clock).toISOString());
+    assert.equal((await status()).readiness.reason, 'READINESS_STALE');
+    assert.equal(
+      (await s.adapters.storage.reviewTargetChecks!(s.f.project.id))[0]!.checked_at,
+      check.checked_at,
+    );
+    await competitorHost.preflight();
+    const competitor = (await s.adapters.storage.reviewTargets!())[0]!;
+    assert.notEqual(competitor.instance_id, first.instance_id);
+    clock += 5_000;
+    s.f.clock.now = new Date(clock);
+    t.mock.timers.tick(5_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal((await s.adapters.storage.reviewTargets!())[0]!.instance_id, competitor.instance_id);
+    assert.equal((await status()).readiness.status, 'ready');
+    clock += 61_000;
+    s.f.clock.now = new Date(clock);
+    t.mock.timers.tick(5_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal((await status()).readiness.reason, 'HOST_OFFLINE');
+  } finally {
+    release.resolve();
+    await running;
+  }
+  await competitorHost.preflight();
+  await host.close();
+  assert.equal((await status()).readiness.status, 'ready');
+});
+
+it('closes runtime handles and watcher ownership even when offline target publication fails', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  await s.submit(s.f);
+  let storageClosed = 0,
+    searchClosed = 0,
+    released = 0;
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    if (!env?.BINDING_REVIEW_PROJECT_ID) {
+      const publish = app.storage.publishReviewTarget!.bind(app.storage);
+      app.storage.publishReviewTarget = (target) =>
+        target.state === 'offline' ? Promise.reject(new Error('private-target-failure')) : publish(target);
+      const observe = app.storage.observeReviewWatcher!.bind(app.storage);
+      app.storage.observeReviewWatcher = (observation) => {
+        if (observation.state === 'offline' && observation.active === false && observation.operation_id)
+          released++;
+        return observe(observation);
+      };
+      const closeStorage = app.storage.close.bind(app.storage);
+      app.storage.close = () => {
+        storageClosed++;
+        return closeStorage();
+      };
+      const closeSearch = app.searchAdapter.close.bind(app.searchAdapter);
+      app.searchAdapter.close = () => {
+        searchClosed++;
+        return closeSearch();
+      };
+    }
+    return app;
+  };
+  const host = await s.host();
+  await host.runOnce();
+  await host.close();
+  assert.equal(released, 1);
+  assert.equal(storageClosed, 1);
+  assert.equal(searchClosed, 1);
+  assert.ok(s.events.some((row) => row.event === 'target_observation_failed'));
+  assert.doesNotMatch(JSON.stringify(s.events), /private-target-failure/);
+  await host.close();
+  assert.equal(storageClosed, 1);
+});
+
 it('attributes a missing-evidence rejection to the verifier and fences an unsupported approval', async (t) => {
   const s = await setup(t);
   await s.enroll(s.f);

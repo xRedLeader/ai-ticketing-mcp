@@ -442,17 +442,12 @@ export async function scanReviews({
       try {
         if (!(await stillAssigned()))
           throw Object.assign(new Error('Review authority changed.'), { code: 'REVIEW_DISPATCH_REVOKED' });
-        if (
-          !(await progress('reviewing', 'review_started', {
-            begin_attempt: true,
-            progress_at: progressStarted,
-            lease_expires_at: new Date(claimedAt + reviewLeaseMs).toISOString(),
-          }))
-        )
-          throw new ReviewLaunchError({
-            code: 'EAGAIN',
-            message: 'Review progress is temporarily unavailable.',
-          });
+        // Progress is diagnostic; beforeReviewSend owns provider admission.
+        await progress('reviewing', 'review_started', {
+          begin_attempt: true,
+          progress_at: progressStarted,
+          lease_expires_at: new Date(claimedAt + reviewLeaseMs).toISOString(),
+        });
         decision = await review({ detail, submission, observe: observeProvider });
         if (
           !['approve', 'request_changes'].includes(decision?.decision) ||

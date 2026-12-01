@@ -446,20 +446,31 @@ function repository(db: Executor): Transaction {
         reviewProgressColumns.map((name) => progress[name]),
       );
     },
-    async reviewTargets() {
-      return (await db.query('SELECT * FROM review_host_targets ORDER BY target LIMIT 101')).rows.map(
-        decode,
-      ) as unknown as ReviewHostTarget[];
-    },
-    async reviewTargetChecks(projectId) {
+    async reviewTargets(reviewerId = null, target = null, now = Date.now()) {
       return (
-        await db.query('SELECT * FROM review_target_checks WHERE project_id=$1 ORDER BY target LIMIT 101', [
-          projectId,
-        ])
+        await runQuery(
+          "SELECT * FROM review_host_targets ORDER BY CASE WHEN target=$2 THEN 0 WHEN state='online' AND observed_at>$3 AND observed_at<=$4 THEN CASE WHEN reviewer_id=$1::uuid THEN 1 ELSE 2 END WHEN reviewer_id=$1::uuid THEN 3 ELSE 4 END,target LIMIT 101",
+          [reviewerId, target, new Date(now - 60_000).toISOString(), new Date(now + 5_000).toISOString()],
+        )
+      ).rows.map(decode) as unknown as ReviewHostTarget[];
+    },
+    async reviewTargetChecks(projectId, targets) {
+      return (
+        await runQuery(
+          'SELECT * FROM review_target_checks WHERE project_id=$1 AND ($2::text[] IS NULL OR target=ANY($2::text[])) ORDER BY target LIMIT 101',
+          [projectId, targets ?? null],
+        )
       ).rows.map(decode) as unknown as ReviewTargetCheck[];
     },
-    async setReviewTarget(target) {
+    async setReviewTarget(target, heartbeat = false) {
       validateReviewTarget(target);
+      if (heartbeat) {
+        await runQuery(
+          "UPDATE review_host_targets SET observed_at=$1 WHERE target=$2 AND instance_id=$3 AND scope=$4 AND state='online'",
+          [target.observed_at, target.target, target.instance_id, target.scope],
+        );
+        return;
+      }
       await db.query(
         "INSERT INTO review_host_targets(target,reviewer_id,instance_id,scope,provision_workspaces,state,observed_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(target) DO UPDATE SET reviewer_id=excluded.reviewer_id,instance_id=excluded.instance_id,scope=excluded.scope,provision_workspaces=excluded.provision_workspaces,state=excluded.state,observed_at=excluded.observed_at WHERE excluded.observed_at>=review_host_targets.observed_at AND (excluded.state='online' OR excluded.instance_id=review_host_targets.instance_id)",
         [
@@ -476,7 +487,7 @@ function repository(db: Executor): Transaction {
     async setReviewTargetCheck(check) {
       validateReviewTargetCheck(check);
       await db.query(
-        "INSERT INTO review_target_checks(project_id,target,generation,instance_id,scope,checked_at,issue) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE EXISTS(SELECT 1 FROM review_host_targets WHERE target=$2 AND instance_id=$4 AND scope=$5 AND state='online') AND (($3::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=$1 AND target=$2)) OR EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=$1 AND generation=$3 AND target=$2)) ON CONFLICT(project_id,target) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,scope=excluded.scope,checked_at=excluded.checked_at,issue=excluded.issue WHERE excluded.checked_at>=review_target_checks.checked_at",
+        "INSERT INTO review_target_checks(project_id,target,generation,instance_id,scope,checked_at,issue) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE EXISTS(SELECT 1 FROM review_host_targets WHERE target=$2 AND instance_id=$4 AND scope=$5 AND state='online') AND (($3::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=$1 AND target=$2)) OR EXISTS(SELECT 1 FROM review_dispatches WHERE project_id=$1 AND generation=$3 AND target=$2)) ON CONFLICT(project_id,target) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,scope=excluded.scope,checked_at=excluded.checked_at,issue=excluded.issue WHERE excluded.checked_at>=review_target_checks.checked_at OR excluded.generation IS DISTINCT FROM review_target_checks.generation OR excluded.instance_id<>review_target_checks.instance_id OR excluded.scope<>review_target_checks.scope",
         [
           check.project_id,
           check.target,
@@ -850,14 +861,17 @@ export class PostgresStorage implements StorageAdapter {
   observeReviewProgress(observation: ReviewProgressObservation) {
     return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
   }
-  reviewTargets() {
-    return this.reader.reviewTargets!();
+  reviewTargets(reviewerId?: string | null, target?: string | null, now?: number) {
+    return this.reader.reviewTargets!(reviewerId, target, now);
   }
-  reviewTargetChecks(projectId: string) {
-    return this.reader.reviewTargetChecks!(projectId);
+  reviewTargetChecks(projectId: string, targets?: string[]) {
+    return this.reader.reviewTargetChecks!(projectId, targets);
   }
   publishReviewTarget(target: ReviewHostTarget) {
     return this.transaction('catalog', async (tx) => tx.setReviewTarget!(target));
+  }
+  heartbeatReviewTarget(target: ReviewHostTarget) {
+    return this.transaction('catalog', async (tx) => tx.setReviewTarget!(target, true));
   }
   recordReviewTargetCheck(check: ReviewTargetCheck) {
     return this.transaction(check.project_id, async (tx) => tx.setReviewTargetCheck!(check));
