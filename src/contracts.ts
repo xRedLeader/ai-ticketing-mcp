@@ -771,6 +771,7 @@ export interface Reader {
     reviewerId?: string | null,
     target?: string | null,
     now?: number,
+    projectId?: string,
   ): Promise<ReviewHostTarget[]>;
   reviewTargetChecks?(projectId: string, targets?: string[]): Promise<ReviewTargetCheck[]>;
   reviewWatchers?(projectId: string): Promise<ReviewWatcher[]>;

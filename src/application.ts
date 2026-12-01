@@ -5271,7 +5271,8 @@ export class Application {
         const enrollment = (await reader.reviewDispatch?.(project.id)) ?? null;
         const now = this.now().getTime();
         const targets =
-          (await reader.reviewTargets?.(project.reviewer_actor_id, enrollment?.target, now)) ?? [];
+          (await reader.reviewTargets?.(project.reviewer_actor_id, enrollment?.target, now, project.id)) ??
+          [];
         const checks =
           (await reader.reviewTargetChecks?.(
             project.id,
@@ -5280,7 +5281,7 @@ export class Application {
         return {
           project_id: project.id,
           readiness: reviewReadiness(project, enrollment, targets, checks, now, admin),
-          targets: admin ? eligibleReviewTargets(project, targets, checks, now) : [],
+          targets: admin ? eligibleReviewTargets(project, targets, checks, now, enrollment) : [],
         };
       });
     if (operation === 'project_get')

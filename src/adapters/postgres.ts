@@ -446,11 +446,28 @@ function repository(db: Executor): Transaction {
         reviewProgressColumns.map((name) => progress[name]),
       );
     },
-    async reviewTargets(reviewerId = null, target = null, now = Date.now()) {
+    async reviewTargets(reviewerId = null, target = null, now = Date.now(), projectId) {
       return (
         await runQuery(
-          "SELECT * FROM review_host_targets ORDER BY CASE WHEN target=$2 THEN 0 WHEN state='online' AND observed_at>$3 AND observed_at<=$4 THEN CASE WHEN reviewer_id=$1::uuid THEN 1 ELSE 2 END WHEN reviewer_id=$1::uuid THEN 3 ELSE 4 END,target LIMIT 101",
-          [reviewerId, target, new Date(now - 60_000).toISOString(), new Date(now + 5_000).toISOString()],
+          `SELECT h.* FROM review_host_targets h
+          LEFT JOIN review_dispatches d ON d.project_id=$5::uuid
+          LEFT JOIN review_target_checks c ON c.project_id=$5::uuid AND c.target=h.target
+            AND c.instance_id=h.instance_id AND c.scope=h.scope
+            AND c.generation IS NOT DISTINCT FROM (CASE WHEN d.target=h.target THEN d.generation ELSE NULL END)
+            AND c.checked_at>$3 AND c.checked_at<=$4
+          ORDER BY CASE WHEN h.target=$2 THEN 0
+            WHEN h.state='online' AND h.observed_at>$3 AND h.observed_at<=$4 THEN
+              CASE WHEN h.reviewer_id=$1::uuid THEN
+                CASE WHEN c.issue IS NULL AND (c.target IS NOT NULL OR h.provision_workspaces) THEN 1 ELSE 2 END
+                ELSE 3 END
+            WHEN h.reviewer_id=$1::uuid THEN 4 ELSE 5 END,h.target LIMIT 101`,
+          [
+            reviewerId,
+            target,
+            new Date(now - 60_000).toISOString(),
+            new Date(now + 5_000).toISOString(),
+            projectId ?? null,
+          ],
         )
       ).rows.map(decode) as unknown as ReviewHostTarget[];
     },
@@ -861,8 +878,8 @@ export class PostgresStorage implements StorageAdapter {
   observeReviewProgress(observation: ReviewProgressObservation) {
     return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
   }
-  reviewTargets(reviewerId?: string | null, target?: string | null, now?: number) {
-    return this.reader.reviewTargets!(reviewerId, target, now);
+  reviewTargets(reviewerId?: string | null, target?: string | null, now?: number, projectId?: string) {
+    return this.reader.reviewTargets!(reviewerId, target, now, projectId);
   }
   reviewTargetChecks(projectId: string, targets?: string[]) {
     return this.reader.reviewTargetChecks!(projectId, targets);

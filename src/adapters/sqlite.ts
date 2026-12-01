@@ -468,15 +468,27 @@ function repository(db: DatabaseSync): Transaction {
           .join(',')}`,
       ).run(...reviewProgressColumns.map((name) => progress[name]));
     },
-    async reviewTargets(reviewerId = null, target = null, now = Date.now()) {
+    async reviewTargets(reviewerId = null, target = null, now = Date.now(), projectId) {
       return prepare(
-        "SELECT * FROM review_host_targets ORDER BY CASE WHEN target=? THEN 0 WHEN state='online' AND observed_at>? AND observed_at<=? THEN CASE WHEN reviewer_id=? THEN 1 ELSE 2 END WHEN reviewer_id=? THEN 3 ELSE 4 END,target LIMIT 101",
+        `WITH selection AS (SELECT ? AS project_id, ? AS target, ? AS after_at, ? AS before_at, ? AS reviewer_id)
+        SELECT h.* FROM review_host_targets h CROSS JOIN selection s
+        LEFT JOIN review_dispatches d ON d.project_id=s.project_id
+        LEFT JOIN review_target_checks c ON c.project_id=s.project_id AND c.target=h.target
+          AND c.instance_id=h.instance_id AND c.scope=h.scope
+          AND c.generation IS (CASE WHEN d.target=h.target THEN d.generation ELSE NULL END)
+          AND c.checked_at>s.after_at AND c.checked_at<=s.before_at
+        ORDER BY CASE WHEN h.target=s.target THEN 0
+          WHEN h.state='online' AND h.observed_at>s.after_at AND h.observed_at<=s.before_at THEN
+            CASE WHEN h.reviewer_id=s.reviewer_id THEN
+              CASE WHEN c.issue IS NULL AND (c.target IS NOT NULL OR h.provision_workspaces=1) THEN 1 ELSE 2 END
+              ELSE 3 END
+          WHEN h.reviewer_id=s.reviewer_id THEN 4 ELSE 5 END,h.target LIMIT 101`,
       )
         .all(
+          projectId ?? null,
           target,
           new Date(now - 60_000).toISOString(),
           new Date(now + 5_000).toISOString(),
-          reviewerId,
           reviewerId,
         )
         .map((row) => ({
@@ -971,9 +983,9 @@ class SqliteStorage extends Handle implements StorageAdapter {
   observeReviewProgress(observation: ReviewProgressObservation) {
     return this.transaction(observation.project_id, (tx) => persistReviewProgress(tx, observation));
   }
-  reviewTargets(reviewerId?: string | null, target?: string | null, now?: number) {
+  reviewTargets(reviewerId?: string | null, target?: string | null, now?: number, projectId?: string) {
     this.open();
-    return repository(this.db).reviewTargets!(reviewerId, target, now);
+    return repository(this.db).reviewTargets!(reviewerId, target, now, projectId);
   }
   reviewTargetChecks(projectId: string, targets?: string[]) {
     this.open();

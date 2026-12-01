@@ -14,7 +14,7 @@ const consent = {
   review_backlog: 'include_pending',
 };
 export function registerReviewReadinessContractTests(name: string, factory: () => Promise<ContractAdapters>) {
-  it(`${name}: inactive and unrelated targets cannot crowd current reviewer candidates out of bounded reads`, async () => {
+  it(`${name}: inactive, unrelated and failed project checks cannot crowd eligible targets out of bounded reads`, async () => {
     const a = await factory();
     try {
       await a.storage.migrate();
@@ -70,6 +70,89 @@ export function registerReviewReadinessContractTests(name: string, factory: () =
       assert.equal(targets.length, 101);
       assert.equal(targets[0]!.target, current.target);
       assert.equal((await a.storage.reviewTargetChecks!(f.project.id, [current.target])).length, 1);
+      for (let i = 0; i < 101; i++) {
+        const blocked = { ...current, target: `a${String(i).padStart(3, '0')}` };
+        await a.storage.publishReviewTarget!(blocked);
+        await a.storage.recordReviewTargetCheck!({
+          project_id: f.project.id,
+          target: blocked.target,
+          generation: null,
+          instance_id: blocked.instance_id,
+          scope: blocked.scope,
+          checked_at: blocked.observed_at,
+          issue: 'EVIDENCE_UNAVAILABLE',
+        });
+      }
+      const filtered = (await f.app.execute(f.admin.id, 'project_dispatcher_status', {
+        project_id: f.project.id,
+      })) as any;
+      assert.deepEqual(
+        filtered.targets.map((row: any) => row.target),
+        [current.target],
+      );
+      const status = async () =>
+        (await f.app.execute(f.admin.id, 'project_dispatcher_status', {
+          project_id: f.project.id,
+        })) as any;
+      const input = { ...consent, project_id: f.project.id, dispatch_target: 'a000' };
+      const preview = (await f.app.execute(f.admin.id, 'project_dispatcher_preview', input)) as any;
+      await f.call(f.admin.id, 'project_dispatcher_register', {
+        ...input,
+        preview_token: preview.preview_token,
+      });
+      const enrollment = (await a.storage.reviewDispatch!(f.project.id))!;
+      const enrolledCheck: ReviewTargetCheck = {
+        project_id: f.project.id,
+        target: input.dispatch_target,
+        generation: enrollment.generation,
+        instance_id: current.instance_id,
+        scope: current.scope,
+        checked_at: current.observed_at,
+        issue: 'EVIDENCE_UNAVAILABLE',
+      };
+      await a.storage.recordReviewTargetCheck!(enrolledCheck);
+      assert.equal((await status()).readiness.reason, 'EVIDENCE_UNAVAILABLE');
+      assert.deepEqual(
+        (await status()).targets.map((row: any) => row.target),
+        [current.target],
+      );
+      assert.equal(
+        (
+          await a.storage.reviewTargets!(
+            f.other.id,
+            input.dispatch_target,
+            f.clock.now.getTime(),
+            f.project.id,
+          )
+        )[0]!.target,
+        input.dispatch_target,
+      );
+      await a.storage.recordReviewTargetCheck!({ ...enrolledCheck, issue: null });
+      await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+      assert.deepEqual(
+        (await status()).targets.map((row: any) => row.target),
+        [current.target],
+        'a revoked-generation check cannot make an alias eligible',
+      );
+      let candidate = current;
+      for (const replacement of [{ instance_id: randomUUID() }, { scope: 'b'.repeat(64) }]) {
+        candidate = { ...candidate, ...replacement };
+        await a.storage.publishReviewTarget!(candidate);
+        assert.deepEqual((await status()).targets, [], 'a replaced owner or scope needs a matching check');
+        await a.storage.recordReviewTargetCheck!({
+          project_id: f.project.id,
+          target: candidate.target,
+          generation: null,
+          instance_id: candidate.instance_id,
+          scope: candidate.scope,
+          checked_at: candidate.observed_at,
+          issue: null,
+        });
+        assert.deepEqual(
+          (await status()).targets.map((row: any) => row.target),
+          [current.target],
+        );
+      }
     } finally {
       await a.dispose?.();
     }

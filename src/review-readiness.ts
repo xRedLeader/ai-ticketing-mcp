@@ -137,6 +137,7 @@ export function eligibleReviewTargets(
   targets: ReviewHostTarget[],
   checks: ReviewTargetCheck[],
   now: number,
+  enrollment: ReviewDispatch | null = null,
 ) {
   return targets
     .filter((target) => {
@@ -152,6 +153,7 @@ export function eligibleReviewTargets(
           row.target === target.target &&
           row.instance_id === target.instance_id &&
           row.scope === target.scope &&
+          row.generation === (enrollment?.target === target.target ? enrollment.generation : null) &&
           fresh(row.checked_at, now),
       );
       return check ? check.issue === null : target.provision_workspaces;
