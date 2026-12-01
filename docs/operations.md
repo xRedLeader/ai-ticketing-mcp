@@ -164,6 +164,8 @@ Evidence preflight identifies criteria with no citation or only confirmed missin
 
 The dispatcher defaults to `"reviewPacketFormat": "full"`. Set `"reviewPacketFormat": "compact"` in its local configuration to share repeated hexadecimal chunks inside complete JSON attachments. The single request carries a dictionary and ordered parts that reconstruct the original attachment text exactly. The dispatcher uses the full representation whenever the candidate fails to reduce both UTF-8 input bytes and reference tokens. See the [review benchmark](review-benchmark.md).
 
+For advisory `openai-responses` reviews, set `"reviewPacketFormat": "on_demand"` to let the reviewer fetch long hexadecimal values from complete attachments. Codex CLI and binding reviews require full or compact packets. The initial packet retains the surrounding text and a SHA-256 reference for each deferred value. `read_evidence` returns the exact original UTF-8 text from the submission snapshot. A reviewer checking a raw value must fetch its reference. Each follow-up rechecks authorization, retains the original provider admission, and sends the review history again; the ledger counts each request and its reported usage. The dispatcher allows up to eight follow-up batches and 32 reads within a shared two-minute deadline. A failure following an accepted tool call goes to manual reconciliation.
+
 ## Health and metrics
 
 - `/healthz`: process liveness.

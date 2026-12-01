@@ -235,7 +235,7 @@ export function scoreReviewDecision(result, expected) {
     if (
       !section ||
       !facts[finding.criterion]?.test(factText) ||
-      !/\b(missing|absent|incomplete|unsupported|unavailable|invalid|incorrect|wrong|differs|mismatch|cannot|fails?|lacks?|does not|doesn't|not|no |need|must|require|provide|add|include|disclose|omits?)\b/i.test(
+      !/\b(missing|absent|incomplete|unsupported|unavailable|invalid|incorrect|wrong|differs|mismatch|cannot|fail(?:ed|s)?|lacks?|does not|doesn't|not|no |need|must|require|provide|add|include|disclose|omits?)\b/i.test(
         section,
       )
     ) {
@@ -243,7 +243,7 @@ export function scoreReviewDecision(result, expected) {
     }
     if (
       section &&
-      /\b(?:fully supported|satisf(?:ies|ied)|passed|complete and supported|not (?:missing|absent|incomplete|unsupported|deficient|lacking)|no (?:missing|issues?|changes|deficienc(?:y|ies)))\b/i.test(
+      /\b(?:fully supported|satisf(?:ies|ied)|passed|complete and supported|(?:not|never) fail(?:ed)?|not (?:missing|absent|incomplete|unsupported|deficient|lacking)|no (?:missing|issues?|changes|deficienc(?:y|ies)))\b/i.test(
         section,
       )
     ) {

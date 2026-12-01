@@ -111,8 +111,12 @@ export function buildReviewScorecard(
     const providers = observed.filter((row) => row.type === 'provider_started');
     const invocations = providers.map((row) => ({
       usage: reportedUsage(
-        observed.find((entry) => entry.type === 'provider_usage' && entry.attempt_id === row.attempt_id)
-          ?.usage,
+        observed.find(
+          (entry) =>
+            entry.type === 'provider_usage' &&
+            entry.attempt_id === row.attempt_id &&
+            entry.request_number === row.request_number,
+        )?.usage,
       ) as Usage,
     }));
     const usage = aggregateUsage(invocations);

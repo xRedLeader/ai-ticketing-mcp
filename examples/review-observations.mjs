@@ -62,6 +62,7 @@ export const observationSchema = z
     at_ms: z.number().int().nonnegative(),
     attempt_id: identifier.optional(),
     attempt_number: z.number().int().positive().optional(),
+    request_number: z.number().int().positive().optional(),
     binding: z.boolean().optional(),
     generation: identifier.nullable().optional(),
     reviewer_id: identifier.optional(),

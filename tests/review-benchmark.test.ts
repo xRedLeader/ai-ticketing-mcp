@@ -166,6 +166,14 @@ it('requires the observed and expected prefixes in negative header feedback', ()
   const feedbackWith = (header: string) => decision.feedback.replace(/SAMPLE-HEADER:.*$/, header);
   const observed = 'e37d5cd68b3d10f2';
   const required = '53594e5448524354';
+  const reportedValues = `observed_prefix=${observed}, expected_prefix=${required}`;
+  assert.equal(
+    scoreReviewDecision(
+      { ...decision, feedback: feedbackWith(`SAMPLE-HEADER failed. ${reportedValues}`) },
+      expected,
+    ).pass,
+    true,
+  );
   assert.equal(
     scoreReviewDecision(
       {
@@ -179,6 +187,7 @@ it('requires the observed and expected prefixes in negative header feedback', ()
     true,
   );
   for (const header of [
+    `SAMPLE-HEADER has not failed. ${reportedValues}`,
     'SAMPLE-HEADER: cache.json sample header is wrong.',
     `SAMPLE-HEADER: wrong prefix; observed_prefix=deadbeefdeadbeef, expected_prefix=${required}.`,
     `SAMPLE-HEADER: wrong prefix; observed_prefix=${observed}.`,
