@@ -9,6 +9,7 @@ import { createMcpServer, type Principal } from './mcp.js';
 import type { Application } from './application.js';
 import { parseMcpProfile } from './profiles.js';
 import type { ProfileRecorder } from './profiling.js';
+import type { TimingRecorder } from './server-timing.js';
 
 export interface HttpConfig {
   publicUrl: string;
@@ -17,6 +18,7 @@ export interface HttpConfig {
   port?: number;
   allowedOrigins?: string[];
   profiler?: ProfileRecorder;
+  timing?: TimingRecorder;
   authenticate: (authorization: string | undefined) => Promise<Principal>;
 }
 function json(res: ServerResponse, status: number, value: unknown) {
@@ -159,6 +161,7 @@ export function createHttpServer(app: Application, config: HttpConfig) {
           ...config.profiler?.metrics,
           ...(await app.storage.metrics()),
           ...(await app.storage.deliveryMetrics?.()),
+          ...config.timing?.metrics,
         };
         res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' });
         res.end(
@@ -199,13 +202,13 @@ export function createHttpServer(app: Application, config: HttpConfig) {
         disconnect.abort();
         void mcp.close().catch(() => {});
       });
-      await mcp.connect(
+      const profiled =
         config.profiler?.wrapTransport(transport, {
           transport: 'http',
           profile,
           actorId: principal.actorId,
-        }) ?? transport,
-      );
+        }) ?? transport;
+      await mcp.connect(config.timing?.wrapTransport(profiled, 'http', profile) ?? profiled);
       await transport.handleRequest(req, res, parsed);
     } catch (error) {
       if (res.destroyed) return;

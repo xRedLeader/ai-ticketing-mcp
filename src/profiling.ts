@@ -18,6 +18,7 @@ import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
 
 export interface ProfileOptions {
   directory: string;
+  build?: string;
   maxFileBytes?: number;
   maxFiles?: number;
   maxQueueBytes?: number;
@@ -68,6 +69,7 @@ export interface ProfileSegment {
 }
 export interface ProfileRun {
   v: 1;
+  build?: string;
   run_id: string;
   started_at: string;
   ended_at?: string;
@@ -141,6 +143,7 @@ class Recorder implements ProfileRecorder {
     this.runDirectory = join(resolve(options.directory), `run-${Date.now()}-${process.pid}-${id}`);
     this.run = {
       v: 1,
+      ...(options.build && /^[0-9a-f]{7,64}$/.test(options.build) ? { build: options.build } : {}),
       run_id: id,
       started_at: new Date().toISOString(),
       status: 'open',

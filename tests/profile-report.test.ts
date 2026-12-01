@@ -1,10 +1,11 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { cp, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename, resolve } from 'node:path';
 import { analyzeProfile } from '../src/profile-report.js';
+import { rollupProfiles } from '../src/profile-rollup.js';
 import { countReferenceTokens } from '../src/tokens.js';
 
 const message = (
@@ -57,6 +58,56 @@ const result = (id: string | number, data: any = {}) => {
     result: { content: [{ type: 'text', text: JSON.stringify(envelope) }], structuredContent: envelope },
   };
 };
+it('rolls up observed follow-ups and repeated reads, with deterministic resume and digest invalidation', async () => {
+  const connection = 'rollup-connection-private';
+  const args = { project_id: 'project-private', ticket_id: 'ticket-private' };
+  const context = request(1, 'ticket_context', args);
+  const evidence = { omitted: [{ retrieve_with: 'ticket_get', arguments: args }], text: 'PRIVATE' };
+  await recording(
+    [
+      message(1, connection, 'incoming', context),
+      message(2, connection, 'outgoing', result(1, evidence)),
+      sent(3, 2, connection),
+      message(4, connection, 'incoming', request(2, 'ticket_get', args)),
+      message(5, connection, 'outgoing', result(2)),
+      sent(6, 5, connection),
+      message(7, connection, 'incoming', { ...context, id: 3 }),
+      message(8, connection, 'outgoing', result(3, evidence)),
+      sent(9, 8, connection),
+    ],
+    async (source) => {
+      const root = await mkdtemp(join(tmpdir(), 'profile-rollup-test-'));
+      try {
+        const run = join(root, 'run-first');
+        const cache = join(root, 'checkpoint.sqlite');
+        await cp(source, run, { recursive: true });
+        const once = await rollupProfiles(root, cache);
+        assert.deepEqual(await rollupProfiles(root, cache), once);
+        assert.equal(once.runs.complete, 1);
+        assert.equal(once.groups.find((row) => row.operation === 'ticket_get')?.followup_fetches, 1);
+        assert.equal(
+          once.groups.find((row) => row.operation === 'ticket_context')?.repeated_context_reads,
+          1,
+        );
+        const proof = await analyzeProfile(source);
+        assert.equal(once.totals.canonical_result_tokens, proof.totals.canonical_text.reference_tokens);
+        assert.doesNotMatch(JSON.stringify(once), /PRIVATE|project-private|ticket-private/);
+        const events = join(run, 'events-000001.jsonl');
+        await writeFile(events, (await readFile(events, 'utf8')).replaceAll('PRIVATE', 'abcdefg'));
+        assert.notEqual(
+          (await rollupProfiles(root, cache)).totals.canonical_result_tokens,
+          once.totals.canonical_result_tokens,
+        );
+        await cp(source, join(root, 'run-conflict'), { recursive: true });
+        const conflict = await rollupProfiles(root, cache);
+        assert.equal(conflict.runs.conflicting_copies, 1);
+        assert.equal(conflict.totals.requests, 0);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
 async function recording(
   records: any[],
   work: (directory: string, metadata: any) => Promise<void>,
@@ -610,7 +661,12 @@ it('exports exact recorded review metadata only when requested, without evidence
     ],
     async (directory) => {
       assert.equal((await analyzeProfile(directory)).review_outcomes, undefined);
-      const report = await analyzeProfile(directory, { reviewOutcomes: true });
+      let observed = 0;
+      const report = await analyzeProfile(directory, {
+        reviewOutcomes: true,
+        observe: () => observed++,
+      });
+      assert.equal(observed, report.calls.length);
       assert.equal(report.review_outcomes!.length, 4);
       const recorded = report.review_outcomes!.find((row) => row.kind === 'review');
       assert.equal(recorded?.id, review);

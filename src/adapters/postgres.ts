@@ -1,3 +1,4 @@
+import { timePhase } from '../server-timing.js';
 import pg from 'pg';
 import { readdir, readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -420,6 +421,7 @@ function translate(error: unknown): never {
   throw error;
 }
 function repository(db: Executor): Transaction {
+  const runQuery = (sql: string, values?: unknown[]) => timePhase('storage_ms', () => db.query(sql, values));
   const field = (table: Table, key: string) => {
     ensure(columns[table]?.includes(key), 'INVALID_QUERY', 'Unknown storage field.');
     return `"${key}"`;
@@ -488,26 +490,26 @@ function repository(db: Executor): Transaction {
     },
     async reviewWatchers(projectId) {
       return (
-        await db.query('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
+        await runQuery('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
       ).rows.map(decode) as unknown as ReviewWatcher[];
     },
     async setReviewWatcher(incoming) {
       if (incoming.source === 'shared' && incoming.state === 'healthy') {
         const registration = (
-          await db.query('SELECT generation FROM review_dispatches WHERE project_id=$1', [
+          await runQuery('SELECT generation FROM review_dispatches WHERE project_id=$1', [
             incoming.project_id,
           ])
         ).rows[0];
         if (registration?.generation !== incoming.generation) return;
       }
       const row = (
-        await db.query('SELECT * FROM review_watchers WHERE project_id=$1 AND source=$2', [
+        await runQuery('SELECT * FROM review_watchers WHERE project_id=$1 AND source=$2', [
           incoming.project_id,
           incoming.source,
         ])
       ).rows[0];
       const next = nextReviewWatcher(row ? (decode(row) as unknown as ReviewWatcher) : null, incoming);
-      await db.query(
+      await runQuery(
         'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
         [
           next.project_id,
@@ -527,14 +529,14 @@ function repository(db: Executor): Transaction {
     },
     async pendingReviewCount(projectId) {
       return (
-        await db.query(
+        await runQuery(
           "SELECT count(*)::float AS count FROM tickets WHERE project_id=$1 AND status='in_review'",
           [projectId],
         )
       ).rows[0]!.count;
     },
     async reviewDispatch(projectId) {
-      const row = (await db.query('SELECT * FROM review_dispatches WHERE project_id=$1', [projectId]))
+      const row = (await runQuery('SELECT * FROM review_dispatches WHERE project_id=$1', [projectId]))
         .rows[0];
       return row ? (decode(row) as unknown as ReviewDispatch) : null;
     },
@@ -546,8 +548,8 @@ function repository(db: Executor): Transaction {
       );
       const rows =
         afterProjectId === undefined
-          ? await db.query('SELECT * FROM review_dispatches ORDER BY project_id LIMIT $1', [limit])
-          : await db.query(
+          ? await runQuery('SELECT * FROM review_dispatches ORDER BY project_id LIMIT $1', [limit])
+          : await runQuery(
               'SELECT * FROM review_dispatches WHERE project_id>$1 ORDER BY project_id LIMIT $2',
               [afterProjectId, limit],
             );
@@ -571,7 +573,7 @@ function repository(db: Executor): Transaction {
         'Reviewer and target must both be supplied or null.',
       );
       if (reviewerId === null) {
-        await db.query('DELETE FROM review_dispatches WHERE project_id=$1', [projectId]);
+        await runQuery('DELETE FROM review_dispatches WHERE project_id=$1', [projectId]);
         return;
       }
       ensure(
@@ -579,7 +581,7 @@ function repository(db: Executor): Transaction {
         'INVALID_INPUT',
         'Review target must be a configured alias.',
       );
-      await db.query(
+      await runQuery(
         'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation,authority,provider,evidence_scope,backlog,after_event_seq) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,authority=excluded.authority,provider=excluded.provider,evidence_scope=excluded.evidence_scope,backlog=excluded.backlog,after_event_seq=excluded.after_event_seq,heartbeat_at=NULL,issue=NULL WHERE (review_dispatches.reviewer_id,review_dispatches.target,review_dispatches.authority,review_dispatches.provider,review_dispatches.evidence_scope,review_dispatches.backlog,review_dispatches.after_event_seq) IS DISTINCT FROM (excluded.reviewer_id,excluded.target,excluded.authority,excluded.provider,excluded.evidence_scope,excluded.backlog,excluded.after_event_seq)',
         [
           projectId,
@@ -596,7 +598,7 @@ function repository(db: Executor): Transaction {
     },
     async executionStatusCounts(projectId, ticketId) {
       const rows = (
-        await db.query(
+        await runQuery(
           'SELECT status,count(*) AS count FROM execution_jobs WHERE project_id=$1 AND ticket_id=$2 GROUP BY status',
           [projectId, ticketId],
         )
@@ -605,17 +607,17 @@ function repository(db: Executor): Transaction {
     },
     async milestoneProgress(projectId, milestoneId) {
       return milestoneProgress(
-        (await db.query(milestoneProgressSql('$1', '$2'), [projectId, milestoneId])).rows[0],
+        (await runQuery(milestoneProgressSql('$1', '$2'), [projectId, milestoneId])).rows[0],
       );
     },
     async lockArtifactReferences(exclusive = false) {
-      await db.query(
+      await runQuery(
         `SELECT ${exclusive ? 'pg_advisory_xact_lock' : 'pg_advisory_xact_lock_shared'}(71402912)`,
       );
     },
     async artifactPinned(query) {
       const installed = (
-        await db.query(
+        await runQuery(
           "SELECT to_regclass('ideas') IS NOT NULL AS ideas, to_regclass('milestones') IS NOT NULL AS milestones, to_regclass('research_spikes') IS NOT NULL AS research_spikes",
         )
       ).rows[0];
@@ -629,10 +631,10 @@ function repository(db: Executor): Transaction {
         },
         tables,
       );
-      return (await db.query(sql, values)).rows[0].pinned === true;
+      return (await runQuery(sql, values)).rows[0].pinned === true;
     },
     async lockExecutionController() {
-      const result = await db.query("SELECT * FROM execution_controllers WHERE id='execution' FOR UPDATE");
+      const result = await runQuery("SELECT * FROM execution_controllers WHERE id='execution' FOR UPDATE");
       return result.rows[0] ? (decode(result.rows[0]) as unknown as Tables['execution_controllers']) : null;
     },
     async compareExecutionRun(previous, next) {
@@ -663,7 +665,7 @@ function repository(db: Executor): Transaction {
         previous.reservation_token,
         previous.locked_until,
       );
-      const result = await db.query(
+      const result = await runQuery(
         `UPDATE execution_jobs SET ${keys.map((key, i) => `${key}=$${i + 1}`).join(',')} WHERE id=$10 AND project_id=$11 AND status=$12 AND reservation_token IS NOT DISTINCT FROM $13::uuid AND locked_until IS NOT DISTINCT FROM $14::timestamptz`,
         values,
       );
@@ -672,7 +674,7 @@ function repository(db: Executor): Transaction {
     async automaticallyAssigned(ticket) {
       const {
         rows: [row],
-      } = await db.query(
+      } = await runQuery(
         `SELECT type,actor_id,data->>'auto_assignee_id' AS assignee
         FROM events WHERE project_id=$1 AND entity_id=$2 AND
         (type IN ('work.claimed','ticket.assigned') OR
@@ -692,7 +694,7 @@ function repository(db: Executor): Transaction {
         'INVALID_QUERY',
         'Question page limit must be 1–10001 and offset must be nonnegative.',
       );
-      const result = await db.query(
+      const result = await runQuery(
         `SELECT q.* FROM notes q WHERE q.project_id=$1 AND q.ticket_id=$2 AND q.kind='question' AND q.blocking=$3 AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.answer_to=q.id AND a.kind='answer') ORDER BY q.created_at,q.id LIMIT $4 OFFSET $5`,
         [projectId, ticketId, blocking, limit, offset],
       );
@@ -722,7 +724,7 @@ function repository(db: Executor): Transaction {
         policy === 'unblocking'
           ? `t.priority,CASE WHEN t.created_at<=($5::timestamptz-interval '24 hours') THEN 0 ELSE 1 END,CASE WHEN t.created_at<=($5::timestamptz-interval '24 hours') THEN 0 ELSE (SELECT count(*) FROM links outgoing JOIN tickets dependent ON dependent.id=outgoing.target_id AND dependent.project_id=t.project_id WHERE outgoing.project_id=t.project_id AND outgoing.source_id=t.id AND outgoing.kind='blocks' AND dependent.status NOT IN ('done','cancelled')) END DESC,t.created_at,t.id`
           : 't.priority,t.created_at,t.id';
-      const result = await db.query(
+      const result = await runQuery(
         `SELECT t.* FROM tickets t WHERE t.project_id=$1 AND t.work_kind='delivery' AND t.status IN ('ready','in_progress') AND (t.assignee_id IS NULL OR t.assignee_id=$2) AND t.capabilities <@ $3::text[] AND t.labels @> $4::text[] AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.ticket_id=t.id AND c.expires_at>$5) AND NOT EXISTS(SELECT 1 FROM links l JOIN tickets prerequisite ON prerequisite.id=l.source_id WHERE l.target_id=t.id AND l.kind='blocks' AND prerequisite.status<>'done') AND NOT EXISTS(SELECT 1 FROM notes q WHERE q.ticket_id=t.id AND q.kind='question' AND q.blocking AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.answer_to=q.id AND a.kind='answer')) ORDER BY ${order} LIMIT $6 OFFSET $7`,
         [projectId, actorId, capabilities, labels, now, limit, offset],
       );
@@ -766,7 +768,7 @@ function repository(db: Executor): Transaction {
         'Invalid offset.',
       );
       values.push(limit, query.offset ?? 0);
-      const result = await db.query(
+      const result = await runQuery(
         `SELECT * FROM "${table}"${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}${order ? ` ORDER BY ${order}` : ''} LIMIT $${values.length - 1} OFFSET $${values.length}`,
         values,
       );
@@ -795,7 +797,7 @@ function repository(db: Executor): Transaction {
               .filter((name) => name !== '"id"')
               .map((name) => `${name}=EXCLUDED.${name}`)
               .join(',')}`;
-      await db.query(
+      await runQuery(
         `INSERT INTO "${table}" (${names.join(',')}) VALUES (${keys.map((_, i) => `$${i + 1}`).join(',')})${conflict}`,
         values,
       );
@@ -834,7 +836,7 @@ function repository(db: Executor): Transaction {
       );
       ensure(table !== 'github_evidence', 'IMMUTABLE_EVIDENCE', 'GitHub evidence snapshots are immutable.');
       ensure(table !== 'outbound_deliveries', 'IMMUTABLE_DELIVERY', 'Outbound deliveries are immutable.');
-      await db.query(`DELETE FROM "${table}" WHERE id=$1`, [id]);
+      await runQuery(`DELETE FROM "${table}" WHERE id=$1`, [id]);
     },
   };
 }
@@ -956,7 +958,9 @@ export class PostgresStorage implements StorageAdapter {
     try {
       await client.query('BEGIN');
       // A project lock orders writes and event cursors by commit, including graph mutations.
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [scope]);
+      await timePhase('lock_ms', () =>
+        client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [scope]),
+      );
       const result = await work(repository(client));
       await client.query('COMMIT');
       return result;

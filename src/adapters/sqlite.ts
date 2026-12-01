@@ -1,3 +1,4 @@
+import { startTiming, timePhase } from '../server-timing.js';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync, realpathSync, existsSync, openSync, closeSync } from 'node:fs';
 import { migrateSqlite, readSqliteMigrations } from '../hot-reload-sqlite.js';
@@ -441,6 +442,11 @@ function translate(error: unknown): never {
   throw error;
 }
 function repository(db: DatabaseSync): Transaction {
+  const prepare = (sql: string) => ({
+    all: (...values: SQLInputValue[]) => timePhase('storage_ms', () => db.prepare(sql).all(...values)),
+    get: (...values: SQLInputValue[]) => timePhase('storage_ms', () => db.prepare(sql).get(...values)),
+    run: (...values: SQLInputValue[]) => timePhase('storage_ms', () => db.prepare(sql).run(...values)),
+  });
   const field = (table: Table, key: string) => {
     ensure(columns[table]?.includes(key), 'INVALID_QUERY', 'Unknown storage field.');
     return `"${key}"`;
@@ -515,26 +521,26 @@ function repository(db: DatabaseSync): Transaction {
       );
     },
     async reviewWatchers(projectId) {
-      return db
-        .prepare('SELECT * FROM review_watchers WHERE project_id=? ORDER BY source')
+      return prepare('SELECT * FROM review_watchers WHERE project_id=? ORDER BY source')
         .all(projectId)
         .map((row) => ({ ...decode(row), active: row.active === 1 })) as unknown as ReviewWatcher[];
     },
     async setReviewWatcher(incoming) {
       if (incoming.source === 'shared' && incoming.state === 'healthy') {
-        const registration = db
-          .prepare('SELECT generation FROM review_dispatches WHERE project_id=?')
-          .get(incoming.project_id);
+        const registration = prepare('SELECT generation FROM review_dispatches WHERE project_id=?').get(
+          incoming.project_id,
+        );
         if (registration?.generation !== incoming.generation) return;
       }
-      const row = db
-        .prepare('SELECT * FROM review_watchers WHERE project_id=? AND source=?')
-        .get(incoming.project_id, incoming.source);
+      const row = prepare('SELECT * FROM review_watchers WHERE project_id=? AND source=?').get(
+        incoming.project_id,
+        incoming.source,
+      );
       const next = nextReviewWatcher(
         row ? ({ ...decode(row), active: row.active === 1 } as unknown as ReviewWatcher) : null,
         incoming,
       );
-      db.prepare(
+      prepare(
         'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
       ).run(
         next.project_id,
@@ -553,21 +559,20 @@ function repository(db: DatabaseSync): Transaction {
     },
     async pendingReviewCount(projectId) {
       return Number(
-        db
-          .prepare("SELECT count(*) AS count FROM tickets WHERE project_id=? AND status='in_review'")
-          .get(projectId)!.count,
+        prepare("SELECT count(*) AS count FROM tickets WHERE project_id=? AND status='in_review'").get(
+          projectId,
+        )!.count,
       );
     },
     async reviewDispatch(projectId) {
-      const row = db.prepare('SELECT * FROM review_dispatches WHERE project_id=?').get(projectId);
+      const row = prepare('SELECT * FROM review_dispatches WHERE project_id=?').get(projectId);
       return row ? (decode(row) as unknown as ReviewDispatch) : null;
     },
     async reviewDispatches(limit, afterProjectId) {
       page(limit, 0);
-      return db
-        .prepare(
-          `SELECT * FROM review_dispatches${afterProjectId === undefined ? '' : ' WHERE project_id>?'} ORDER BY project_id LIMIT ?`,
-        )
+      return prepare(
+        `SELECT * FROM review_dispatches${afterProjectId === undefined ? '' : ' WHERE project_id>?'} ORDER BY project_id LIMIT ?`,
+      )
         .all(...(afterProjectId === undefined ? [] : [afterProjectId]), limit)
         .map(decode) as unknown as ReviewDispatch[];
     },
@@ -589,7 +594,7 @@ function repository(db: DatabaseSync): Transaction {
         'Reviewer and target must both be supplied or null.',
       );
       if (reviewerId === null) {
-        db.prepare('DELETE FROM review_dispatches WHERE project_id=?').run(projectId);
+        prepare('DELETE FROM review_dispatches WHERE project_id=?').run(projectId);
         return;
       }
       ensure(
@@ -597,7 +602,7 @@ function repository(db: DatabaseSync): Transaction {
         'INVALID_INPUT',
         'Review target must be a configured alias.',
       );
-      db.prepare(
+      prepare(
         'INSERT INTO review_dispatches(project_id,reviewer_id,target,generation,authority,provider,evidence_scope,backlog,after_event_seq) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET reviewer_id=excluded.reviewer_id,target=excluded.target,generation=excluded.generation,authority=excluded.authority,provider=excluded.provider,evidence_scope=excluded.evidence_scope,backlog=excluded.backlog,after_event_seq=excluded.after_event_seq,heartbeat_at=NULL,issue=NULL WHERE (review_dispatches.reviewer_id,review_dispatches.target,review_dispatches.authority,review_dispatches.provider,review_dispatches.evidence_scope,review_dispatches.backlog,review_dispatches.after_event_seq) IS NOT (excluded.reviewer_id,excluded.target,excluded.authority,excluded.provider,excluded.evidence_scope,excluded.backlog,excluded.after_event_seq)',
       ).run(
         projectId,
@@ -613,10 +618,9 @@ function repository(db: DatabaseSync): Transaction {
     },
     async executionStatusCounts(projectId, ticketId) {
       return Object.fromEntries(
-        db
-          .prepare(
-            'SELECT status,count(*) AS count FROM execution_jobs WHERE project_id=? AND ticket_id=? GROUP BY status',
-          )
+        prepare(
+          'SELECT status,count(*) AS count FROM execution_jobs WHERE project_id=? AND ticket_id=? GROUP BY status',
+        )
           .all(projectId, ticketId)
           .map((row) => [String(row.status), Number(row.count)]),
       );
@@ -625,10 +629,9 @@ function repository(db: DatabaseSync): Transaction {
       // The caller's BEGIN IMMEDIATE already serializes reference writes and physical reads.
     },
     async artifactPinned(query) {
-      const tables = db
-        .prepare(
-          "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('ideas','milestones','research_spikes')",
-        )
+      const tables = prepare(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('ideas','milestones','research_spikes')",
+      )
         .all()
         .map((row) => String(row.name));
       const values: string[] = [];
@@ -640,7 +643,7 @@ function repository(db: DatabaseSync): Transaction {
         },
         tables,
       );
-      return (db.prepare(sql).get(...values) as { pinned: number }).pinned === 1;
+      return (prepare(sql).get(...values) as { pinned: number }).pinned === 1;
     },
     async lockExecutionController() {
       return await this.get('execution_controllers', 'execution');
@@ -664,22 +667,20 @@ function repository(db: DatabaseSync): Transaction {
         'error_code',
       ] as const;
       return (
-        db
-          .prepare(
-            `UPDATE execution_jobs SET ${keys.map((key) => `${key}=?`).join(',')} WHERE id=? AND project_id=? AND status=? AND reservation_token IS ? AND locked_until IS ?`,
-          )
-          .run(
-            ...keys.map((key) => encode(key, next[key])),
-            previous.id,
-            previous.project_id,
-            previous.status,
-            previous.reservation_token,
-            previous.locked_until,
-          ).changes === 1
+        prepare(
+          `UPDATE execution_jobs SET ${keys.map((key) => `${key}=?`).join(',')} WHERE id=? AND project_id=? AND status=? AND reservation_token IS ? AND locked_until IS ?`,
+        ).run(
+          ...keys.map((key) => encode(key, next[key])),
+          previous.id,
+          previous.project_id,
+          previous.status,
+          previous.reservation_token,
+          previous.locked_until,
+        ).changes === 1
       );
     },
     async milestoneProgress(projectId, milestoneId) {
-      return milestoneProgress(db.prepare(milestoneProgressSql('?', '?')).get(projectId, milestoneId)!);
+      return milestoneProgress(prepare(milestoneProgressSql('?', '?')).get(projectId, milestoneId)!);
     },
     async get<K extends Table>(table: K, id: string) {
       return (await this.find(table, { where: { id } as Query<Tables[K]>['where'], limit: 1 }))[0] ?? null;
@@ -709,23 +710,20 @@ function repository(db: DatabaseSync): Transaction {
         ?.map((item) => `${field(table, String(item.field))} ${item.direction === 'desc' ? 'DESC' : 'ASC'}`)
         .join(',');
       page(query.limit ?? 1000, query.offset ?? 0);
-      return db
-        .prepare(
-          `SELECT * FROM "${table}"${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}${order ? ` ORDER BY ${order}` : ''} LIMIT ? OFFSET ?`,
-        )
+      return prepare(
+        `SELECT * FROM "${table}"${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}${order ? ` ORDER BY ${order}` : ''} LIMIT ? OFFSET ?`,
+      )
         .all(...values, query.limit ?? 1000, query.offset ?? 0)
         .map(decode) as unknown as Tables[K][];
     },
     async automaticallyAssigned(ticket) {
-      const row = db
-        .prepare(
-          `SELECT type,actor_id,json_extract(data,'$.auto_assignee_id') AS assignee
+      const row = prepare(
+        `SELECT type,actor_id,json_extract(data,'$.auto_assignee_id') AS assignee
         FROM events WHERE project_id=? AND entity_id=? AND
         (type IN ('work.claimed','ticket.assigned') OR
          (type IN ('ticket.updated','ticket.invalidated') AND json_type(data,'$.assignment_unchanged') IS NOT 'true'))
         ORDER BY seq DESC LIMIT 1`,
-        )
-        .get(ticket.project_id, ticket.id);
+      ).get(ticket.project_id, ticket.id);
       return (
         row?.type === 'work.claimed' &&
         row.actor_id === ticket.assignee_id &&
@@ -734,10 +732,9 @@ function repository(db: DatabaseSync): Transaction {
     },
     async unansweredQuestions(projectId, ticketId, blocking, limit, offset) {
       page(limit, offset);
-      return db
-        .prepare(
-          `SELECT q.* FROM notes q WHERE q.project_id=? AND q.ticket_id=? AND q.kind='question' AND q.blocking=? AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.kind='answer' AND a.answer_to=q.id) ORDER BY q.created_at,q.id LIMIT ? OFFSET ?`,
-        )
+      return prepare(
+        `SELECT q.* FROM notes q WHERE q.project_id=? AND q.ticket_id=? AND q.kind='question' AND q.blocking=? AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.kind='answer' AND a.answer_to=q.id) ORDER BY q.created_at,q.id LIMIT ? OFFSET ?`,
+      )
         .all(projectId, ticketId, Number(blocking), limit, offset)
         .map(decode) as unknown as Note[];
     },
@@ -759,10 +756,9 @@ function repository(db: DatabaseSync): Transaction {
         policy === 'unblocking'
           ? `t.priority,CASE WHEN t.created_at<=? THEN 0 ELSE 1 END,CASE WHEN t.created_at<=? THEN 0 ELSE (SELECT count(*) FROM links outgoing JOIN tickets dependent ON dependent.id=outgoing.target_id AND dependent.project_id=t.project_id WHERE outgoing.project_id=t.project_id AND outgoing.source_id=t.id AND outgoing.kind='blocks' AND dependent.status NOT IN ('done','cancelled')) END DESC,t.created_at,t.id`
           : 't.priority,t.created_at,t.id';
-      return db
-        .prepare(
-          `SELECT t.* FROM tickets t WHERE t.project_id=? AND t.work_kind='delivery' AND t.status IN ('ready','in_progress') AND (t.assignee_id IS NULL OR t.assignee_id=?) AND NOT EXISTS(SELECT 1 FROM json_each(t.capabilities) c WHERE c.value NOT IN (SELECT value FROM json_each(?))) AND NOT EXISTS(SELECT 1 FROM json_each(?) l WHERE l.value NOT IN (SELECT value FROM json_each(t.labels))) AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.ticket_id=t.id AND c.expires_at>?) AND NOT EXISTS(SELECT 1 FROM links l JOIN tickets p ON p.id=l.source_id WHERE l.project_id=t.project_id AND l.target_id=t.id AND l.kind='blocks' AND p.status<>'done') AND NOT EXISTS(SELECT 1 FROM notes q WHERE q.project_id=t.project_id AND q.ticket_id=t.id AND q.kind='question' AND q.blocking=1 AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.answer_to=q.id AND a.kind='answer')) ORDER BY ${order} LIMIT ? OFFSET ?`,
-        )
+      return prepare(
+        `SELECT t.* FROM tickets t WHERE t.project_id=? AND t.work_kind='delivery' AND t.status IN ('ready','in_progress') AND (t.assignee_id IS NULL OR t.assignee_id=?) AND NOT EXISTS(SELECT 1 FROM json_each(t.capabilities) c WHERE c.value NOT IN (SELECT value FROM json_each(?))) AND NOT EXISTS(SELECT 1 FROM json_each(?) l WHERE l.value NOT IN (SELECT value FROM json_each(t.labels))) AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.ticket_id=t.id AND c.expires_at>?) AND NOT EXISTS(SELECT 1 FROM links l JOIN tickets p ON p.id=l.source_id WHERE l.project_id=t.project_id AND l.target_id=t.id AND l.kind='blocks' AND p.status<>'done') AND NOT EXISTS(SELECT 1 FROM notes q WHERE q.project_id=t.project_id AND q.ticket_id=t.id AND q.kind='question' AND q.blocking=1 AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.answer_to=q.id AND a.kind='answer')) ORDER BY ${order} LIMIT ? OFFSET ?`,
+      )
         .all(
           projectId,
           actorId,
@@ -801,7 +797,7 @@ function repository(db: DatabaseSync): Transaction {
               .filter((key) => key !== 'id')
               .map((key) => `${field(table, key)}=excluded.${field(table, key)}`)
               .join(',')}`;
-      db.prepare(
+      prepare(
         `INSERT INTO "${table}" (${keys.map((key) => field(table, key)).join(',')}) VALUES (${keys.map(() => '?').join(',')})${conflict}`,
       ).run(...keys.map((key) => encode(key, record[key])));
     },
@@ -843,7 +839,7 @@ function repository(db: DatabaseSync): Transaction {
         'IMMUTABLE_DELIVERY',
         'Outbound delivery records are immutable.',
       );
-      db.prepare(`DELETE FROM "${table}" WHERE id=?`).run(id);
+      prepare(`DELETE FROM "${table}" WHERE id=?`).run(id);
     },
   };
 }
@@ -890,18 +886,23 @@ function write<T>(shared: Shared, work: (db: DatabaseSync) => Promise<T>): Promi
     'Use the supplied transaction for writes; index documents after the transaction commits.',
   );
   const context = { shared, active: true };
+  const endLock = startTiming('lock_ms');
   const task = shared.tail
     .then(() =>
       activeWriter.run(context, async () => {
         const deadline = Date.now() + 5000;
-        for (;;) {
-          try {
-            shared.writer.exec('BEGIN IMMEDIATE');
-            break;
-          } catch (error) {
-            if ((error as { errcode?: number }).errcode !== 5 || Date.now() >= deadline) throw error;
-            await delay(10);
+        try {
+          for (;;) {
+            try {
+              shared.writer.exec('BEGIN IMMEDIATE');
+              break;
+            } catch (error) {
+              if ((error as { errcode?: number }).errcode !== 5 || Date.now() >= deadline) throw error;
+              await delay(10);
+            }
           }
+        } finally {
+          endLock?.();
         }
         try {
           const result = await work(shared.writer);

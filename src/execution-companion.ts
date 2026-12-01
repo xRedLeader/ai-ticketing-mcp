@@ -52,6 +52,7 @@ export type ExecutionApplication = Pick<
 > &
   Partial<Pick<Application, 'tryReuseExecutionRun'>>;
 export interface ExecutionCompanionOptions {
+  timing?: Pick<import('./server-timing.js').TimingRecorder, 'dispatchQueueAge'>;
   application: ExecutionApplication;
   capacity: HostCapacity;
   recipes: ExecutionRecipeRegistry;
@@ -172,6 +173,7 @@ export class ExecutionCompanion {
         if (!owned) return false;
         const job = await app.reserveExecutionRun(actor, project, candidate.id, LEASE_MS, controller);
         if (!job) continue;
+        this.options.timing?.dispatchQueueAge('execution_dispatch', job.created_at);
         const token = job.reservation_token!;
         let recipe;
         try {

@@ -11,6 +11,7 @@ import type { Application } from '../src/application.js';
 import { DomainError } from '../src/contracts.js';
 import { createHttpServer } from '../src/http.js';
 import { createProfileRecorder } from '../src/profiling.js';
+import { createTimingRecorder } from '../src/server-timing.js';
 
 it('lists the researcher profile in CLI help without initializing a runtime', async () => {
   const { stdout, stderr } = await promisify(execFile)(
@@ -19,6 +20,8 @@ it('lists the researcher profile in CLI help without initializing a runtime', as
     { env: { ...process.env, STORAGE_ADAPTER: 'invalid-not-needed-for-help' }, windowsHide: true },
   );
   assert.match(stdout, /stdio \[--profile NAME\].*\bresearcher\b/);
+  for (const command of ['profile-capacity', 'profile-report', 'profile-rollup', 'workflow-usage-report'])
+    assert.ok(stdout.includes(command), command);
   assert.equal(stderr, '');
 });
 
@@ -37,6 +40,7 @@ async function removeFixture(directory: string) {
 it('captures HTTP discovery, tools, prompts and resources without changing any MCP result or recording headers', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'ticketing-profile-runtime-'));
   const recorder = await createProfileRecorder({ directory });
+  const timing = await createTimingRecorder(directory);
   const received: unknown[] = [];
   const bearer = 'Bearer header-only-test-value';
   try {
@@ -55,6 +59,7 @@ it('captures HTTP discovery, tools, prompts and resources without changing any M
           return { actorId: 'fixture-actor', scopes: new Set(['ticketing:read']) };
         },
         profiler,
+        timing: profiler ? timing : undefined,
       });
       await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
       const address = server.address();
@@ -87,7 +92,14 @@ it('captures HTTP discovery, tools, prompts and resources without changing any M
       }
     }
     await recorder.close();
+    await timing.close();
     assert.deepEqual(received[0], received[1]);
+    const file = (await readdir(directory)).find((name) => name.startsWith('timing-'));
+    assert.ok(file);
+    const timings = await readFile(join(directory, file), 'utf8');
+    assert.match(timings, /"operation":"tools\/list"/);
+    assert.match(timings, /"operation":"project_list".*"serialization_ms":/);
+    assert.doesNotMatch(timings, /header-only-test-value|fixture-actor|project\[s\]/);
     const events = await records(recorder.runDirectory);
     const messages = events
       .filter((item) => item.type === 'message')
@@ -128,6 +140,27 @@ it('captures HTTP discovery, tools, prompts and resources without changing any M
     const report = await readFile(output, 'utf8');
     assert.ok(report.includes('tools/call'));
     assert.equal(report.includes('header-only-test-value'), false);
+    const rollup = join(directory, 'rollup.json');
+    await promisify(execFile)(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        'src/cli.ts',
+        'profile-rollup',
+        '--input',
+        directory,
+        '--checkpoint',
+        join(directory, 'checkpoint.sqlite'),
+        '--output',
+        rollup,
+      ],
+      {
+        env: { ...process.env, DATABASE_URL: '', STORAGE_ADAPTER: 'invalid-not-needed-for-rollup' },
+        windowsHide: true,
+      },
+    );
+    assert.equal(JSON.parse(await readFile(rollup, 'utf8')).runs.complete, 1);
     await assert.rejects(
       promisify(execFile)(
         process.execPath,
@@ -168,6 +201,7 @@ it('captures HTTP discovery, tools, prompts and resources without changing any M
     );
     assert.equal(JSON.parse(await readFile(incompleteOutput, 'utf8')).complete, false);
   } finally {
+    await timing.close();
     await recorder.close();
     await removeFixture(directory);
   }

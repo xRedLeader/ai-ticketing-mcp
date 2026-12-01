@@ -67,6 +67,7 @@ import { reviewProgressView } from './review-progress.js';
 import { eligibleReviewTargets, reviewReadiness } from './review-readiness.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
 import { serializeSuccessEnvelope } from './envelope.js';
+import { timePhase, type TimingRecorder } from './server-timing.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
 import { countReferenceTokens, queryExcerpt } from './tokens.js';
 import { CachedEmbeddings } from './query-embeddings.js';
@@ -5547,12 +5548,14 @@ export class Application {
         };
       });
     if (operation === 'ticket_context') {
-      const snapshot = await this.storage.readSnapshot(async (reader) => {
-        const actor = await this.actor(actorId, reader);
-        const project = await this.access(reader, actor, input.project_id);
-        return this.collectContext(reader, actor, project, input, viewerProfile, bindContext);
+      return timePhase('context_ms', async () => {
+        const snapshot = await this.storage.readSnapshot(async (reader) => {
+          const actor = await this.actor(actorId, reader);
+          const project = await this.access(reader, actor, input.project_id);
+          return this.collectContext(reader, actor, project, input, viewerProfile, bindContext);
+        });
+        return this.packContext(snapshot, input);
       });
-      return this.packContext(snapshot, input);
     }
     if (bindContext && viewerProfile && ['checkpoint_get', 'ticket_history'].includes(operation))
       return this.storage.readSnapshot(async (reader) => {
@@ -6209,7 +6212,9 @@ export class Application {
     input: Input<'ticket_context'>,
     receipt?: Record<string, unknown>,
   ) {
-    return this.packContext(await this.collectContext(reader, actor, project, input), input, receipt);
+    return timePhase('context_ms', async () =>
+      this.packContext(await this.collectContext(reader, actor, project, input), input, receipt),
+    );
   }
   private async executionHistoryIdentity(reader: Reader, projectId: string, ticketId: string) {
     let statuses = await reader.executionStatusCounts?.(projectId, ticketId);
@@ -6842,9 +6847,10 @@ export class Application {
     }
     return deliveries.length;
   }
-  async indexOnce(limit = 10) {
+  async indexOnce(limit = 10, timing?: Pick<TimingRecorder, 'dispatchQueueAge'>) {
     const jobs = await this.storage.leaseJobs(limit, 300_000);
     for (const job of jobs) {
+      timing?.dispatchQueueAge('index_dispatch', job.available_at);
       try {
         const document = await this.sourceDocument(this.storage, job.kind, job.entity_id);
         if (document) {

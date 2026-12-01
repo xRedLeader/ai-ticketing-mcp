@@ -176,6 +176,36 @@ Built-in adapters also expose `webhook_pending` (all unsent rows, including old 
 
 ## MCP profiling
 
+### Incremental offline report
+
+Run the rollup as a separate local process. Use a fresh output filename for each run and keep the same SQLite checkpoint. The CLI lowers its CPU scheduling priority. It checks digests of closed captures and tokenizes only new or changed runs. A resumed report describes the retained capture directories at scan time.
+
+```sh
+node dist/cli.js profile-rollup --input .local/token-profiles --checkpoint .local/profile-checkpoint.sqlite --output .local/profile-rollup-01.json
+```
+
+The report distinguishes intact event data from complete call delivery. It counts open and unreadable manifests, duplicate or conflicting copies, and observable dropped, evicted, and missing records. Discovery, canonical result, projected catalog, and serialized RPC token counts overlap. Latency percentiles use paired server snapshots. Repeated context requests and omission follow-ups are candidates observed within one connection. Stateless HTTP captures can miss cross-request relationships.
+
+`MCP_PROFILE_BUILD_SHA` optionally records a hex build identifier. A client can annotate traffic it already classifies using request metadata `ticketing/traffic-class` with `model` or `maintenance`. Historical and unmarked traffic report as unknown. Reports and checkpoints contain measurements and hashed identifiers, so keep them in the local diagnostics directory.
+
+### Usage per accepted revision
+
+Use a trusted read-only ticket SQLite snapshot and local usage-budget ledgers. An optional rollup adds MCP reference counts for responses that explicitly identify the matching project, ticket, and requirements revision. Provider usage comes from ledger settlements. Unreported usage remains unknown. Ledger settlements may include exact `submission_id` or `review_id` links when a trusted dispatcher observes the receipts. The report checks any provided links against the snapshot and attributes revision-level activity to the first independent approval of the current approved submission.
+
+```sh
+node dist/cli.js workflow-usage-report --sqlite .local/ticket-snapshot.sqlite --ledger .local/usage.sqlite --input .local/profile-rollup-01.json --output .local/workflow-usage-01.json
+```
+
+For archived real-client benchmark results, run `node --import tsx scripts/workflow-usage-replay.ts --input REPORT.json --output NEW_FILE.json`. It verifies the fixture and reported usage against retained data. Attempts split by a requirement change report as unknown where the original record does not identify usage by revision.
+
+### Server timings
+
+Set `MCP_TIMING_DIRECTORY` for stdio, HTTP, or a worker to collect content-free timing independently of raw capture. The asynchronous file writer queues up to 1,024 fixed-shape records and records peak backlog, lag, drops and sink failures. HTTP exposes these counters on the existing metrics endpoint. Graceful shutdown writes the final counters to each process's timing file. Include the directory in local diagnostics retention.
+
+SQLite reports time waiting for its writer gate and database lock. PostgreSQL reports project advisory-lock wait. SQL time and count cover adapter repository statements, while context time includes collection and packing. Serialization covers the canonical tool envelope. The transport observation includes outgoing send completion. These phases overlap. Third-party adapters can omit storage timing. Index-dispatch age starts at the currently eligible job timestamp.
+
+Run `node --import tsx scripts/server-timing-benchmark.ts NEW_FILE.json` for paired SQLite trials with discovery, context, contending claims, and a slow-writer stress case. Compare per-operation p50/p95/p99, CPU, sampled process RSS, throughput and dropped rows.
+
 Raw MCP capture is opt-in for CLI stdio and HTTP server processes. For development, configure a private local directory in the server environment and restart the server:
 
 ```env

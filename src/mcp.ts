@@ -7,6 +7,7 @@ import { parseMcpProfile, profileOperations, type McpProfile } from './profiles.
 import { serializeSuccessEnvelope } from './envelope.js';
 import { readWorkerAdvice } from './worker-guidance.js';
 import defaultWorkerGuide from './worker-advice.json' with { type: 'json' };
+import { timePhase } from './server-timing.js';
 
 const artifactReadWithoutReview = schemas.artifact_read.omit({ ticket_id: true });
 
@@ -123,13 +124,17 @@ export function createMcpServer(
             operation === 'run_wait' ? http?.signal : undefined,
           );
           const guide = guideFile && operation === 'project_list' ? await currentGuide() : undefined;
-          const text = serializeSuccessEnvelope(
-            guide ? { ...(result as object), worker_guide: guide } : result,
-          );
+          const serialized = timePhase('serialization_ms', () => {
+            const text = serializeSuccessEnvelope(
+              guide ? { ...(result as object), worker_guide: guide } : result,
+            );
+            return { text, structuredContent: JSON.parse(text) };
+          });
+          const { text, structuredContent } = serialized;
           app.recordReferenceTokens?.('result', text);
           if (guide) deliveredGuide = guide;
           return {
-            structuredContent: JSON.parse(text),
+            structuredContent,
             content: [{ type: 'text' as const, text }],
           };
         } catch (error) {
@@ -145,7 +150,7 @@ export function createMcpServer(
             data: null,
             error: { code: safe.code, message: safe.message, details: safe.details as Record<string, any> },
           };
-          const text = JSON.stringify(structuredContent);
+          const text = timePhase('serialization_ms', () => JSON.stringify(structuredContent));
           app.recordReferenceTokens?.('result', text);
           return {
             isError: true,
