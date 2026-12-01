@@ -40,7 +40,7 @@ export function checkProductionConfig(env, compose, realm) {
     'TICKETING_DOMAIN: set an operator-owned DNS hostname, without scheme, port or path.',
   );
   fail(
-    domain(env.LOGIN_DOMAIN) && env.LOGIN_DOMAIN !== env.TICKETING_DOMAIN,
+    domain(env.LOGIN_DOMAIN) && env.LOGIN_DOMAIN.toLowerCase() !== String(env.TICKETING_DOMAIN).toLowerCase(),
     'LOGIN_DOMAIN: set a separate operator-owned DNS hostname.',
   );
   fail(
@@ -71,6 +71,7 @@ export function checkProductionConfig(env, compose, realm) {
   if (arguments.length >= 3 && (!realm || typeof realm !== 'object' || Array.isArray(realm))) {
     errors.push('Keycloak realm: supply a JSON realm object, then export current realm again.');
   } else if (realm) {
+    fail(realm.enabled === true, 'Keycloak realm: enable the realm, then export it again.');
     const scopes = Array.isArray(realm.clientScopes) ? realm.clientScopes : [];
     const clients = Array.isArray(realm.clients) ? realm.clients : [];
     fail(

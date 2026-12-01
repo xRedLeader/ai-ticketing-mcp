@@ -67,6 +67,23 @@ it('checks exact production identities, assigned realm audience, private ports a
       );
     assert.ok(!errors.join('\n').includes(env.DB_PASSWORD));
   }
+  for (const enabled of [false, undefined, 'true'])
+    assert.ok(
+      checkProductionConfig(env, compose, { ...realm, enabled }).includes(
+        'Keycloak realm: enable the realm, then export it again.',
+      ),
+    );
+  const sameHost = env.TICKETING_DOMAIN.toUpperCase();
+  assert.deepEqual(
+    checkProductionConfig({
+      ...env,
+      LOGIN_DOMAIN: sameHost,
+      KEYCLOAK_PUBLIC_URL: `https://${sameHost}`,
+      OAUTH_ISSUER: `https://${sameHost}/realms/ticketing`,
+      OAUTH_JWKS_URL: `https://${sameHost}/realms/ticketing/protocol/openid-connect/certs`,
+    }),
+    ['LOGIN_DOMAIN: set a separate operator-owned DNS hostname.'],
+  );
   assert.deepEqual(
     checkProductionConfig({ ...env, ALLOWED_ORIGIN_HOSTS: ' tickets.acme.org , console.acme.org ' }),
     [],

@@ -8,6 +8,7 @@ import { createRuntime } from './runtime.js';
 import { HostCapacity } from './host-capacity.js';
 import { loadExecutionRecipes } from './execution-recipes.js';
 import { ExecutionCompanion } from './execution-companion.js';
+import { createTimingRecorder, type TimingRecorder } from './server-timing.js';
 
 async function main() {
   const { values } = parseArgs({
@@ -44,6 +45,7 @@ async function main() {
     ...(values.sqlite ? { STORAGE_ADAPTER: 'sqlite', SQLITE_PATH: values.sqlite } : {}),
   });
   let capacity: HostCapacity | undefined;
+  let timing: TimingRecorder | undefined;
   const abort = new AbortController();
   const stop = () => abort.abort();
   process.once('SIGINT', stop);
@@ -86,7 +88,10 @@ async function main() {
       if (!(error instanceof DomainError) || error.code !== 'NOT_FOUND') throw error;
       capacity.configureHost(values.host);
     }
+    if (process.env.MCP_TIMING_DIRECTORY)
+      timing = await createTimingRecorder(process.env.MCP_TIMING_DIRECTORY);
     const companion = new ExecutionCompanion({
+      timing,
       application: app,
       capacity,
       recipes,
@@ -143,6 +148,7 @@ async function main() {
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);
     capacity?.close();
+    await timing?.close();
     await app.storage.close();
   }
 }

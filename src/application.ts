@@ -63,8 +63,11 @@ import {
 } from './result-schemas.js';
 import { inspectMemory } from './memory.js';
 import { effectiveReviewRoute } from './review-route.js';
+import { reviewProgressView } from './review-progress.js';
+import { eligibleReviewTargets, reviewReadiness } from './review-readiness.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
 import { serializeSuccessEnvelope } from './envelope.js';
+import { timePhase, type TimingRecorder } from './server-timing.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
 import { countReferenceTokens, queryExcerpt } from './tokens.js';
 import { CachedEmbeddings } from './query-embeddings.js';
@@ -4979,6 +4982,57 @@ export class Application {
         throw new DomainError('UNKNOWN_OPERATION', 'Unknown mutation.');
     }
   }
+  private async pendingReviewProgress(reader: Reader, project: Project, ticket: Ticket, at: string) {
+    if (!reader.reviewProgress || project.policy === 'self') return;
+    const [submission] = await reader.find('submissions', {
+      where: { project_id: project.id, ticket_id: ticket.id },
+      order: [
+        { field: 'ticket_revision', direction: 'desc' },
+        { field: 'id', direction: 'desc' },
+      ],
+      limit: 1,
+    });
+    if (!submission || submission.requirements_revision !== ticket.requirements_revision) return;
+    const [progress, enrollment, watchers, reviews] = await Promise.all([
+      reader.reviewProgress(project.id, ticket.id),
+      reader.reviewDispatch?.(project.id) ?? null,
+      reader.reviewWatchers?.(project.id) ?? [],
+      reader.find('reviews', {
+        where: { project_id: project.id, ticket_id: ticket.id, submission_id: submission.id },
+        order: [
+          { field: 'ticket_revision', direction: 'desc' },
+          { field: 'id', direction: 'desc' },
+        ],
+        limit: 1,
+      }),
+    ]);
+    let eligible = true;
+    if (enrollment?.after_event_seq) {
+      const [event] = await reader.find('events', {
+        where: {
+          project_id: project.id,
+          entity_id: ticket.id,
+          type: 'ticket.submitted',
+          seq: { gt: enrollment.after_event_seq },
+        },
+        order: [{ field: 'seq', direction: 'desc' }],
+        limit: 1,
+      });
+      eligible = event?.data.submission_id === submission.id;
+    }
+    return reviewProgressView({
+      project,
+      ticket,
+      submission,
+      progress,
+      enrollment,
+      watchers,
+      review: reviews[0] ?? null,
+      eligible,
+      now: Date.parse(at),
+      route: effectiveReviewRoute(project, enrollment, watchers, Date.parse(at)),
+    });
+  }
   private async details(
     reader: Reader,
     project: Project,
@@ -4987,7 +5041,7 @@ export class Application {
     at = this.timestamp(),
   ) {
     const projectId = project.id;
-    const [criteria, links, claim, blockers, githubEvidence] = await Promise.all([
+    const [criteria, links, claim, blockers, githubEvidence, reviewProgress] = await Promise.all([
       reader.find('criteria', {
         where: { project_id: projectId, ticket_id: ticket.id },
         order: [{ field: 'position', direction: 'asc' }],
@@ -4996,12 +5050,14 @@ export class Application {
       reader.get('claims', ticket.id),
       this.blockers(reader, ticket),
       this.githubEvidence(reader, ticket),
+      this.pendingReviewProgress(reader, project, ticket, at),
     ]);
     const executionHints = this.executionHints(project, ticket);
     return {
       ticket,
       ...(executionHints ? { effective_execution_hints: executionHints } : {}),
       ...(githubEvidence ? { github_evidence: githubEvidence } : {}),
+      ...(reviewProgress ? { review_progress: reviewProgress } : {}),
       criteria,
       links,
       claim: claim
@@ -5206,6 +5262,28 @@ export class Application {
     bindContext = false,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (operation === 'project_dispatcher_status')
+      return this.storage.readSnapshot(async (reader) => {
+        const actor = await this.actor(actorId, reader);
+        const project = await this.access(reader, actor, input.project_id);
+        const member = await reader.get('members', `${project.id}:${actor.id}`);
+        const admin = actor.system_admin || member?.role === 'admin';
+        const enrollment = (await reader.reviewDispatch?.(project.id)) ?? null;
+        const now = this.now().getTime();
+        const targets =
+          (await reader.reviewTargets?.(project.reviewer_actor_id, enrollment?.target, now, project.id)) ??
+          [];
+        const checks =
+          (await reader.reviewTargetChecks?.(
+            project.id,
+            targets.map((row) => row.target),
+          )) ?? [];
+        return {
+          project_id: project.id,
+          readiness: reviewReadiness(project, enrollment, targets, checks, now, admin),
+          targets: admin ? eligibleReviewTargets(project, targets, checks, now, enrollment) : [],
+        };
+      });
     if (operation === 'project_get')
       return this.storage.readSnapshot(async (reader) => {
         const actor = await this.actor(actorId, reader);
@@ -5298,7 +5376,7 @@ export class Application {
           const identity = artifactIdentity.exec(input.artifact_id);
           const run = identity && (await reader.get('execution_jobs', identity[1]!));
           ensure(run && run.project_id === input.project_id, 'NOT_FOUND', 'Execution run not found.');
-          const ticket = await this.ticket(reader, input.project_id, run.ticket_id);
+          const ticket = await this.ticket(reader, input.project_id, input.ticket_id ?? run.ticket_id);
           const submission = (
             await reader.find('submissions', {
               where: { project_id: input.project_id, ticket_id: ticket.id },
@@ -5311,7 +5389,7 @@ export class Application {
           )[0];
           ensure(
             submission?.requirements_revision === ticket.requirements_revision &&
-              run.requirements_revision === ticket.requirements_revision &&
+              (run.ticket_id !== ticket.id || run.requirements_revision === ticket.requirements_revision) &&
               submission.evidence.some((item) => item.references.includes(input.artifact_id)),
             'FORBIDDEN',
             'Reviewer artifact reads require an exact reference in the current submission.',
@@ -5476,12 +5554,14 @@ export class Application {
         };
       });
     if (operation === 'ticket_context') {
-      const snapshot = await this.storage.readSnapshot(async (reader) => {
-        const actor = await this.actor(actorId, reader);
-        const project = await this.access(reader, actor, input.project_id);
-        return this.collectContext(reader, actor, project, input, viewerProfile, bindContext);
+      return timePhase('context_ms', async () => {
+        const snapshot = await this.storage.readSnapshot(async (reader) => {
+          const actor = await this.actor(actorId, reader);
+          const project = await this.access(reader, actor, input.project_id);
+          return this.collectContext(reader, actor, project, input, viewerProfile, bindContext);
+        });
+        return this.packContext(snapshot, input);
       });
-      return this.packContext(snapshot, input);
     }
     if (bindContext && viewerProfile && ['checkpoint_get', 'ticket_history'].includes(operation))
       return this.storage.readSnapshot(async (reader) => {
@@ -6138,7 +6218,9 @@ export class Application {
     input: Input<'ticket_context'>,
     receipt?: Record<string, unknown>,
   ) {
-    return this.packContext(await this.collectContext(reader, actor, project, input), input, receipt);
+    return timePhase('context_ms', async () =>
+      this.packContext(await this.collectContext(reader, actor, project, input), input, receipt),
+    );
   }
   private async executionHistoryIdentity(reader: Reader, projectId: string, ticketId: string) {
     let statuses = await reader.executionStatusCounts?.(projectId, ticketId);
@@ -6329,7 +6411,7 @@ export class Application {
     });
     const maxTokens = input.max_tokens ?? { brief: 4096, standard: 8192, full: 32768 }[input.detail];
     const fingerprint = digest({
-      ...(reviewer ? { reviewer: true } : {}),
+      ...(reviewer ? { reviewer: true, artifact_reference_scope: 'reviewing_ticket' } : {}),
       authorization_binding,
       actor: { id: actor.id, kind: actor.kind, system_admin: actor.system_admin },
       role: member?.role ?? null,
@@ -6341,6 +6423,7 @@ export class Application {
       completionBlockers,
       claim: detail.claim,
       github_evidence: detail.github_evidence,
+      review_progress: detail.review_progress,
       checkpoint,
       prior_checkpoints: checkpoints.slice(1),
       executions,
@@ -6409,6 +6492,7 @@ export class Application {
       not_modified: false,
       ticket: reviewer ? { ...ticket, execution_hints: undefined } : ticket,
       ...(reviewer ? { review_blockers: reviewBlockers } : {}),
+      ...(detail.review_progress ? { review_progress: detail.review_progress } : {}),
       ...(!reviewer && detail.effective_execution_hints
         ? { effective_execution_hints: detail.effective_execution_hints }
         : {}),
@@ -6577,6 +6661,7 @@ export class Application {
             arguments: {
               project_id: project.id,
               artifact_id: reference,
+              ticket_id: ticket.id,
               offset: 0,
               length: 65536,
               max_tokens: 8192,
@@ -6768,9 +6853,10 @@ export class Application {
     }
     return deliveries.length;
   }
-  async indexOnce(limit = 10) {
+  async indexOnce(limit = 10, timing?: Pick<TimingRecorder, 'dispatchQueueAge'>) {
     const jobs = await this.storage.leaseJobs(limit, 300_000);
     for (const job of jobs) {
+      timing?.dispatchQueueAge('index_dispatch', job.available_at);
       try {
         const document = await this.sourceDocument(this.storage, job.kind, job.entity_id);
         if (document) {

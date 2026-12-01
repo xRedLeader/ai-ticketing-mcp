@@ -43,6 +43,8 @@ const usageSchema = z.strictObject({
 });
 const settlementSchema = z.strictObject({
   outcome: z.enum(['succeeded', 'failed', 'rejected', 'cancelled']),
+  submission_id: id.optional(),
+  review_id: id.optional(),
   usage: usageSchema.default(() => usageSchema.parse({})),
   usage_source: id.nullable().default(null),
   runtime_ms: count.nullable(),
@@ -92,6 +94,30 @@ type State = {
   accepted: z.output<typeof acceptanceSchema>[];
   attention: string[];
 };
+
+/** Read a trusted ledger snapshot for offline accounting without creating or mutating it. */
+export function readUsageAccounting(path: string) {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return db
+      .prepare('SELECT state FROM usage_budget_runs ORDER BY id')
+      .all()
+      .flatMap(({ state: value }) => {
+        const state = JSON.parse(value as string) as State;
+        const project_id = id.parse(state.config.project_id);
+        const run_id = id.parse(state.config.run_id);
+        return state.attempts.map(({ admitted_at, settlement, ...admission }) => ({
+          ...admissionSchema.parse(admission),
+          admitted_at: count.parse(admitted_at),
+          settlement: settlement === null ? null : settlementSchema.parse(settlement),
+          project_id,
+          run_id,
+        }));
+      });
+  } finally {
+    db.close();
+  }
+}
 
 function same(a: unknown, b: unknown) {
   return JSON.stringify(a) === JSON.stringify(b);

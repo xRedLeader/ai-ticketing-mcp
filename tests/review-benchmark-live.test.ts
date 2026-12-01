@@ -3,6 +3,27 @@ import { it } from 'node:test';
 import { compareLiveReviews, reviewUsage } from '../scripts/review-benchmark-live.mjs';
 import { createReviewFixture } from '../scripts/fixtures/review-fixture.mjs';
 import { mockReviewDecision } from '../scripts/review-benchmark.mjs';
+import { scoreRetrievalControl } from '../scripts/review-on-demand-control.mjs';
+
+it('counts a control saving only when the independently scored review fetched the decisive body', () => {
+  const { expected } = createReviewFixture('wrong-header');
+  const decision = mockReviewDecision(expected);
+  const full = { mode: 'full', decision, usage: { total: 1000 }, reads: [] };
+  const read = { sha256: 'required', returned_sha256: 'required' };
+  const candidate = { ...full, mode: 'on_demand', usage: { total: 1200 }, reads: [read] };
+  const score = (changes = {}) =>
+    scoreRetrievalControl([full, { ...candidate, ...changes }], expected, 'required');
+  assert.equal(score().verified, true);
+  assert.equal(score().tokensSaved, -200);
+  assert.equal(score().lowerTotalUsage, false);
+  assert.equal(score({ reads: [] }).verified, false);
+  assert.equal(score({ reads: [{ ...read, returned_sha256: 'other' }] }).verified, false);
+  assert.equal(
+    score({ decision: { decision: 'request_changes', feedback: 'Something failed.' } }).tokensSaved,
+    null,
+  );
+  assert.equal(score({ usage: { total: null } }).tokensSaved, null);
+});
 
 it('requires an independently expected verdict and known lower total use for a paired live result', () => {
   const { expected } = createReviewFixture('comment-blocker');

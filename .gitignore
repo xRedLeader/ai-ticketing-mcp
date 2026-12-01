@@ -11,3 +11,4 @@ token-profiles/
 *.dump
 *.sql.gz
 benchmark-results.json
+/.codex-attachments

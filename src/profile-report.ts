@@ -257,7 +257,10 @@ function validEvent(value: any): value is Event {
 /** Reads only the selected recording directory. Output contains no captured content or identifiers. */
 export async function analyzeProfile(
   directory: string,
-  options: { reviewOutcomes?: boolean } = {},
+  options: {
+    reviewOutcomes?: boolean;
+    observe?: (call: ProfileCallReport, request: unknown, response: unknown) => void;
+  } = {},
 ): Promise<ProfileReport> {
   const metadataBytes = await readFile(join(directory, 'run.json'));
   if (!isUtf8(metadataBytes)) throw new Error('Profile run metadata is invalid.');
@@ -672,6 +675,7 @@ export async function analyzeProfile(
       retry_of_request_sequence: retryOf,
       request_fingerprint_sha256: fingerprint,
     });
+    options.observe?.(calls.at(-1)!, message.parsed, response?.parsed);
   }
   const captureComplete = reasons.size === 0;
   const totals: ProfileReport['totals'] = {

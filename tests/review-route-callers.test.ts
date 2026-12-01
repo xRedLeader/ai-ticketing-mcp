@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { it, type TestContext } from 'node:test';
@@ -127,6 +128,7 @@ async function setup(t: TestContext, bindingReviews = true) {
     pending,
     ticket,
     events,
+    dependencies,
     readRoute,
     launches: () => launches,
     failNextTerminal: () => {
@@ -143,7 +145,7 @@ async function setup(t: TestContext, bindingReviews = true) {
     decision(value: string) {
       decision = value;
     },
-    run: () => main(['--config', configPath, '--once'], dependencies),
+    run: (overrides = {}) => main(['--config', configPath, '--once'], { ...dependencies, ...overrides }),
     runContinuous: (wait: () => Promise<void>) =>
       main(['--config', configPath], { ...dependencies, delay: wait }),
     host: async () => {
@@ -175,6 +177,67 @@ async function setup(t: TestContext, bindingReviews = true) {
   };
 }
 
+for (const revoke of [false, true]) {
+  it(`retains one admission across on-demand requests${revoke ? ' and stops after reviewer revocation' : ''}`, async (t) => {
+    const s = await setup(t, false);
+    const previousKey = process.env.REVIEW_OPENAI_API_KEY;
+    process.env.REVIEW_OPENAI_API_KEY = 'offline-only';
+    t.after(() => {
+      if (previousKey === undefined) delete process.env.REVIEW_OPENAI_API_KEY;
+      else process.env.REVIEW_OPENAI_API_KEY = previousKey;
+    });
+    const body = 'ab'.repeat(180);
+    await writeFile(join(s.config.evidenceRoot, 'receipt.txt'), body);
+    await s.writeConfig({ reviewTransport: 'openai-responses', reviewPacketFormat: 'on_demand' });
+    let requests = 0;
+    const operations: string[] = [];
+    await s.run({
+      fetch: async () => {
+        requests++;
+        const watcher = (await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!;
+        assert.equal(watcher.active, true);
+        operations.push(watcher.operation_id!);
+        if (requests === 1) {
+          if (revoke) await s.f.call(s.f.admin.id, 'member_set', { actor_id: s.f.other.id, role: 'viewer' });
+          return Response.json({
+            status: 'completed',
+            output: [
+              {
+                type: 'function_call',
+                name: 'read_evidence',
+                call_id: 'read-1',
+                arguments: JSON.stringify({ sha256: createHash('sha256').update(body).digest('hex') }),
+              },
+            ],
+          });
+        }
+        return Response.json({
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              content: [
+                {
+                  type: 'output_text',
+                  text: JSON.stringify({ decision: 'approve', feedback: 'Independent evidence checked.' }),
+                },
+              ],
+            },
+          ],
+        });
+      },
+    });
+    assert.equal(requests, revoke ? 1 : 2);
+    assert.equal(new Set(operations).size, 1);
+    assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.active, false);
+    assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'in_review');
+    assert.equal(
+      s.events.some((event) => event.event === 'approval_required'),
+      !revoke,
+    );
+  });
+}
+
 for (const [name, binding, decision, status] of [
   ['GAME binding approval', true, 'approve', 'done'],
   ['WCRAFT advisory approval', false, 'approve', 'in_review'],
@@ -191,12 +254,18 @@ for (const [name, binding, decision, status] of [
       assert.equal(route.authority, binding ? 'binding' : 'advisory');
       assert.equal(route.request_changes, binding ? undefined : 'binding');
       assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.active, true);
+      const progress = (await s.f.read(s.ticket.id)).review_progress;
+      assert.equal(progress.state, 'reviewing');
+      assert.equal(progress.submission_id, s.pending.submission.id);
       assert.ok(!JSON.stringify(route).includes(s.configPath));
     });
     await s.run();
     assert.equal(s.launches(), 1);
     assert.equal((await s.readRoute()).health, 'offline');
     assert.equal((await s.f.read(s.ticket.id)).ticket.status, status);
+    const progress = (await s.f.read(s.ticket.id)).review_progress;
+    assert.equal(progress.state, status === 'in_review' ? 'awaiting_human_action' : 'recorded');
+    assert.equal(progress.decision, decision);
     assert.equal(
       (await s.adapters.storage.find('reviews', { where: { submission_id: s.pending.submission.id } }))
         .length,
@@ -204,6 +273,35 @@ for (const [name, binding, decision, status] of [
     );
   });
 }
+
+it('standalone progress persistence failure permits an authorized send and reports a safe dispatch issue', async (t) => {
+  const s = await setup(t);
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    app.storage.observeReviewProgress = async () => {
+      throw new Error('private-metadata-failure');
+    };
+    return app;
+  };
+  await s.run();
+  assert.equal(s.launches(), 1);
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'done');
+  assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.issue, 'REVIEW_DISPATCH_ERROR');
+  assert.doesNotMatch(JSON.stringify(s.events), /private-metadata-failure/);
+});
+
+it('standalone refused provider admission prevents a send even when progress persistence succeeds', async (t) => {
+  const s = await setup(t);
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    app.beginReviewProvider = async () => false;
+    return app;
+  };
+  await s.run();
+  assert.equal(s.launches(), 0);
+  assert.equal((await s.f.read(s.ticket.id)).ticket.status, 'in_review');
+  assert.equal((await s.adapters.storage.reviewWatchers!(s.f.project.id))[0]!.issue, 'REVIEW_WATCHER_BUSY');
+});
 
 it('explicit standalone disabled is observable without sign-in or provider calls', async (t) => {
   const s = await setup(t);

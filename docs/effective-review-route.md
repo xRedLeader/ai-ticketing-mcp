@@ -1,5 +1,7 @@
 # Observed review route
 
+Read [submission review progress](review-progress.md) through `ticket_get` or `ticket_context` for the phase and recovery action of an exact current submission. A route heartbeat establishes watcher health, not progress on every ticket.
+
 Project members can read `project_get.review_route` to distinguish shared review consent from the watcher actually observed. The selected reviewer remains `project.reviewer_actor_id`. The route is a small diagnostic projection; it never grants consent, changes reviewer permissions, or guarantees an outcome for a particular submission.
 
 ```json

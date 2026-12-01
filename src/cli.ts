@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { write } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { setPriority, constants } from 'node:os';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createAuthenticator } from './auth.js';
@@ -13,6 +14,7 @@ import { DomainError, ensure, type Actor } from './contracts.js';
 import type { Operation } from './schemas.js';
 import { parseMcpProfile } from './profiles.js';
 import type { ProfileRecorder } from './profiling.js';
+import { createTimingRecorder, type TimingRecorder } from './server-timing.js';
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
@@ -29,6 +31,8 @@ const { positionals, values } = parseArgs({
     operation: { type: 'string' },
     input: { type: 'string' },
     output: { type: 'string' },
+    checkpoint: { type: 'string' },
+    ledger: { type: 'string', multiple: true },
     'input-file': { type: 'string' },
     url: { type: 'string' },
     'token-env': { type: 'string' },
@@ -53,6 +57,7 @@ function captureSettings(env: NodeJS.ProcessEnv) {
   ensure(directory.trim().length > 0, 'INVALID_CONFIG', 'MCP_PROFILE_DIRECTORY requires a directory.');
   const options = {
     directory,
+    build: env.MCP_PROFILE_BUILD_SHA,
     maxFileBytes: number('MCP_PROFILE_MAX_FILE_BYTES'),
     maxFiles: number('MCP_PROFILE_MAX_FILES'),
     maxQueueBytes: number('MCP_PROFILE_MAX_QUEUE_BYTES'),
@@ -104,7 +109,7 @@ async function capture(env: NodeJS.ProcessEnv) {
 async function main() {
   if (command === 'help') {
     process.stdout.write(
-      `ai-ticketing commands:\n  migrate                 Apply migrations and prepare the configured search profile\n  actor --issuer --subject --name --kind [--admin]   Register an identity (trusted operator)\n  call --actor ID --operation NAME --input-file FILE   Execute as a trusted local operator\n  call --url URL --token-env ACCESS_TOKEN --operation NAME --input-file FILE   Authenticated remote call\n  serve                   Serve authenticated HTTP MCP\n  stdio [--profile NAME]  Local MCP; worker (default), executor, planner, reviewer, researcher, full (actor required outside SQLite)\n  worker [--once]          Process durable indexing and configured webhook deliveries\n  reindex --actor ID --project ID   Rebuild project search indexes\n  inspect --actor ID --project ID   Inspect project and queue metrics\n  profile-capacity         Check shared capture quota and disk headroom (read-only)\n  profile-report --input DIR --output FILE   Analyze captured MCP traffic offline\n\nUse --sqlite PATH for local storage; SQLite stdio initializes its agent and indexing automatically.\nUse --input JSON instead of --input-file for short inputs. Secrets belong in environment variables.\nSet MCP_PROFILE_CAPTURE=true to opt in to sensitive local diagnostic capture. Raw payloads stay local without model-visible output.\n`,
+      `ai-ticketing commands:\n  migrate                 Apply migrations and prepare the configured search profile\n  actor --issuer --subject --name --kind [--admin]   Register an identity (trusted operator)\n  call --actor ID --operation NAME --input-file FILE   Execute as a trusted local operator\n  call --url URL --token-env ACCESS_TOKEN --operation NAME --input-file FILE   Authenticated remote call\n  serve                   Serve authenticated HTTP MCP\n  stdio [--profile NAME]  Local MCP; worker (default), executor, planner, reviewer, researcher, full (actor required outside SQLite)\n  worker [--once]          Process durable indexing and configured webhook deliveries\n  reindex --actor ID --project ID   Rebuild project search indexes\n  inspect --actor ID --project ID   Inspect project and queue metrics\n  profile-capacity         Check shared capture quota and disk headroom (read-only)\n  profile-report --input DIR --output FILE   Analyze captured MCP traffic offline\n  profile-rollup --input DIR --checkpoint FILE --output FILE   Roll up closed runs offline\n  workflow-usage-report --sqlite SNAPSHOT --ledger FILE --output FILE   Attribute recorded usage offline\n\nUse --sqlite PATH for local storage; SQLite stdio initializes its agent and indexing automatically.\nUse --input JSON instead of --input-file for short inputs. Secrets belong in environment variables.\nSet MCP_PROFILE_CAPTURE=true to opt in to sensitive local diagnostic capture. Raw payloads stay local without model-visible output.\n`,
     );
     return;
   }
@@ -142,6 +147,42 @@ async function main() {
     });
     print({ enabled: true, ...result });
     if (!result.ready) process.exitCode = 2;
+    return;
+  }
+  if (command === 'profile-rollup') {
+    ensure(
+      values.input && values.output && values.checkpoint,
+      'INVALID_INPUT',
+      'profile-rollup requires --input CAPTURE_ROOT --checkpoint LOCAL_SQLITE --output NEW_FILE.',
+    );
+    setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
+    const { rollupProfiles } = await import('./profile-rollup.js');
+    const report = await rollupProfiles(values.input, values.checkpoint);
+    await writeFile(values.output, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    print({ report: values.output, runs: report.runs });
+    return;
+  }
+  if (command === 'workflow-usage-report') {
+    ensure(
+      values.sqlite && values.ledger?.length && values.output,
+      'INVALID_INPUT',
+      'workflow-usage-report requires --sqlite TICKET_SNAPSHOT --ledger LEDGER [--ledger LEDGER] --output NEW_FILE.',
+    );
+    setPriority(constants.priority.PRIORITY_BELOW_NORMAL);
+    const { attributeWorkflowUsage } = await import('./workflow-usage-report.js');
+    const { readUsageAccounting } = await import('./usage-budget.js');
+    const references = values.input ? JSON.parse(await readFile(values.input, 'utf8')).revisions : undefined;
+    const report = attributeWorkflowUsage(
+      values.sqlite,
+      values.ledger.flatMap(readUsageAccounting),
+      references,
+    );
+    await writeFile(values.output, JSON.stringify(report, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    print({
+      report: values.output,
+      coverage: report.coverage,
+      accepted_current_revisions: report.outcomes.length,
+    });
     return;
   }
   if (command === 'call' && values.url) {
@@ -187,9 +228,12 @@ async function main() {
   const { createRuntime } = await import('./runtime.js');
   const app = createRuntime(runtimeEnv);
   let profiler: ProfileRecorder | undefined;
+  let timing: TimingRecorder | undefined;
   let keepAlive = false;
   try {
     if (command === 'stdio' || command === 'serve') profiler = await capture(runtimeEnv);
+    if (runtimeEnv.MCP_TIMING_DIRECTORY && ['stdio', 'serve', 'worker'].includes(command))
+      timing = await createTimingRecorder(runtimeEnv.MCP_TIMING_DIRECTORY);
     if (command === 'migrate') {
       await app.storage.migrate();
       if (app.embeddings && app.searchAdapter.capabilities?.semantic !== false)
@@ -270,7 +314,7 @@ async function main() {
           await app.storage.pruneReceipts(new Date(now - retentionMs).toISOString());
           pruneAt = now + 3_600_000;
         }
-        return app.indexOnce(10);
+        return app.indexOnce(10, timing);
       };
       const run = async (work: () => Promise<number>) => {
         try {
@@ -328,13 +372,14 @@ async function main() {
         workerGuideFile ? { workerGuideFile } : undefined,
       );
       const transport = new StdioServerTransport();
-      await server.connect(
+      const profile = parseMcpProfile(values.profile);
+      const profiled =
         profiler?.wrapTransport(transport, {
           transport: 'stdio',
-          profile: parseMcpProfile(values.profile),
+          profile,
           actorId,
-        }) ?? transport,
-      );
+        }) ?? transport;
+      await server.connect(timing?.wrapTransport(profiled, 'stdio', profile) ?? profiled);
       keepAlive = true;
       let closing = false;
       let indexing: Promise<unknown> | undefined;
@@ -342,7 +387,7 @@ async function main() {
       const index = () => {
         if (closing || indexing) return;
         indexing = app
-          .indexOnce(100)
+          .indexOnce(100, timing)
           .catch((error) => {
             process.stderr.write(
               JSON.stringify({
@@ -383,6 +428,7 @@ async function main() {
         await server.close();
         await Promise.all([indexing, delivering]);
         await profiler?.close();
+        await timing?.close();
         await app.searchAdapter.close();
         await app.storage.close();
       };
@@ -411,6 +457,7 @@ async function main() {
         authenticate,
         allowedOrigins: process.env.ALLOWED_ORIGIN_HOSTS?.split(','),
         profiler,
+        timing,
       });
       await new Promise<void>((resolve) =>
         server.listen(Number(process.env.PORT ?? 3000), process.env.HOST ?? '127.0.0.1', resolve),
@@ -424,6 +471,7 @@ async function main() {
         server.close(() => {
           void (async () => {
             await profiler?.close();
+            await timing?.close();
             await app.searchAdapter.close();
             await app.storage.close();
           })();
@@ -438,6 +486,7 @@ async function main() {
   } finally {
     if (!keepAlive) {
       await profiler?.close();
+      await timing?.close();
       await app.searchAdapter.close();
       await app.storage.close();
     }
@@ -451,7 +500,7 @@ main().catch((error) => {
       message:
         error instanceof DomainError
           ? error.message
-          : command === 'profile-report'
+          : ['profile-report', 'profile-rollup', 'workflow-usage-report'].includes(command)
             ? 'Profile report failed. Check the capture directory and use a new writable output file.'
             : 'Command failed. Check database availability and configuration.',
     }) + '\n',

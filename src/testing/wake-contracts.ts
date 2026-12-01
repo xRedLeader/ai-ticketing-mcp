@@ -181,6 +181,34 @@ export function registerWakeContractTests(
       assert.equal(JSON.stringify(audit).includes(first.token), false);
     },
   );
+  check('counts distinct releases with the same reason across wake generations', async (f) => {
+    await f.register({ condition: { kind: 'events', types: ['work.released'] } });
+    const release = async () => {
+      const claim = await f.claim(f.target.id);
+      await f.call(f.worker.id, 'work_release', {
+        ticket_id: f.target.id,
+        claim_token: claim.claim.token,
+        reason: 'Hand off for the next pass.',
+      });
+      await f.drain();
+    };
+    await release();
+    const first = await f.claimWake();
+    assert.ok(first);
+    assert.equal(await f.finish(first), true);
+    await release();
+    await release();
+    const second = await f.claimWake(first.generation);
+    assert.ok(second);
+    assert.equal(second.reasons.length, 1);
+    const [reason] = second.reasons;
+    assert.ok(reason?.kind === 'event');
+    assert.equal(reason.code, 'work.released');
+    assert.equal(reason.count, 2);
+    assert.ok(reason.first_seq > first.through_cursor);
+    assert.ok(reason.last_seq > reason.first_seq);
+  });
+
   for (const exit_code of [0, 1])
     check(
       `recovers ${exit_code ? 'failure' : 'satisfaction'} and missed deadline through restart and bounded unrelated backlog`,

@@ -34,6 +34,26 @@ On November 24, 2026, four isolated Codex invocations requested `gpt-6.2-astra` 
 
 The two compact reviews used 51,582 reported tokens in total, down from 78,950 for the two full reviews. Both reviewers of the damaged receipt cited the observed prefix `e37d5cd68b3d10f2` and the required `53594e5448524354`. All four invocations reported zero cached input. These observations cover this client, model selection and pair of fixtures.
 
+## On-demand retrieval trial
+
+The wrong-header control hides the observed header inside a hash-pinned raw value. Run it on Node 24 with an absolute Codex CLI path and a new local output directory. This command sends the synthetic fixture to the requested model in two isolated sessions and may incur provider charges.
+
+```sh
+node scripts/review-on-demand-control.mjs --out .local/header-trial --codex-bin /absolute/path/to/codex --model gpt-6.2-astra --effort high
+```
+
+`scored-result.json` checks each arm against the five original evidence requirements. The on-demand reviewer also has to request the specific cache receipt value, receive bytes matching its SHA-256, and cite the observed and required headers. `tokensSaved` includes all reported turns and can be negative. An unknown total or failed quality check leaves it null.
+
+To compare a captured submission, supply its archived full Responses request. Keep private captures and reports in a local ignored directory. Freeze the expected evidence findings separately before the run. Score both final decisions against those findings.
+
+```sh
+node scripts/review-on-demand-trial.mjs --request /path/to/full.request.json --out .local/retained-trial --codex-bin /absolute/path/to/codex --effort high --mode both --max-reads 2
+```
+
+The full arm uses the archived decision prompt and schema. In the on-demand arm each read starts a fresh Codex invocation with the previous request and retrieved text. The report sums provider-reported usage across those invocations. The production dispatcher uses native Responses function calls. Its latency and billed cost require a separate measurement.
+
+In one `gpt-6.2-astra` high-effort wrong-header trial, both arms correctly rejected the receipt and cited `e37d5cd68b3d10f2` as the observed header and `53594e5448524354` as required. The full arm used 38,196 reported tokens. The on-demand arm made one verified read and used 40,608 tokens across two invocations, an increase of 2,412 (6.3%). An earlier discarded pair used another 55,695 reported tokens during harness setup. The successful pair reused its recorded initial responses after verifying their prompts, schemas, CLI arguments, and usage. Offline rescoring recognized “failed” as a valid finding while continuing to require both header values.
+
 ## Chunk calibration and ticket lifecycle
 
 `npm run benchmark:review:chunks` compares 32-, 64- and 256-character chunks on fifteen packets and verifies exact reconstruction for every candidate. The compact encoder scans the eligible values once, tries those three sizes and selects the useful candidate with the fewest reference tokens. The calibration reports median encoding time so operators can see the CPU cost.

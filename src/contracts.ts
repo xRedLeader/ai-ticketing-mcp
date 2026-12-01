@@ -82,6 +82,31 @@ export interface ReviewWatcher {
     | 'REVIEW_DISPATCH_ERROR'
     | null;
 }
+export interface ReviewHostTarget {
+  target: string;
+  reviewer_id: string;
+  instance_id: string;
+  scope: string;
+  provision_workspaces: boolean;
+  state: 'online' | 'offline';
+  observed_at: string;
+}
+export interface ReviewTargetCheck {
+  project_id: string;
+  target: string;
+  generation: string | null;
+  instance_id: string;
+  scope: string;
+  checked_at: string;
+  issue:
+    | 'REVIEWER_MISMATCH'
+    | 'REVIEWER_NOT_AUTHORIZED'
+    | 'PROJECT_NOT_INDEPENDENT'
+    | 'WORKSPACE_UNAVAILABLE'
+    | 'EVIDENCE_UNAVAILABLE'
+    | 'REVIEW_DISPATCH_ERROR'
+    | null;
+}
 export type ReviewWatcherObservation = Omit<
   ReviewWatcher,
   'conflict_at' | 'active' | 'issue' | 'operation_id'
@@ -90,6 +115,73 @@ export type ReviewWatcherObservation = Omit<
   operation_id?: string | null;
   issue?: ReviewWatcher['issue'];
 };
+export type ReviewProgressReason =
+  | 'pending'
+  | 'review_started'
+  | 'evidence_paged'
+  | 'execution_evidence'
+  | 'evidence_ambiguous'
+  | 'provider_unavailable'
+  | 'review_failed'
+  | 'review_interrupted'
+  | 'verdict_saved'
+  | 'advisory_decision'
+  | 'recording_failed'
+  | 'review_recorded'
+  | 'manual_review'
+  | 'submission_excluded'
+  | 'route_unavailable'
+  | 'route_conflict'
+  | 'revision_changed'
+  | 'reviewer_conflict'
+  | 'record_unconfirmed'
+  | 'progress_unavailable';
+export interface ReviewProgress {
+  submission_id: string;
+  requirements_revision: number;
+  state: 'queued' | 'reviewing' | 'awaiting_human_action' | 'unable_to_dispatch' | 'recorded' | 'unknown';
+  reason: ReviewProgressReason;
+  last_progress_at: string | null;
+  decision?: 'approve' | 'request_changes';
+  review_id?: string;
+  next: {
+    role: 'dispatcher' | 'reviewer' | 'human_reviewer' | 'project_admin' | 'operator' | 'worker';
+    actor_id?: string;
+    operation?:
+      | 'ticket_get'
+      | 'ticket_context'
+      | 'ticket_history'
+      | 'artifact_read'
+      | 'ticket_review'
+      | 'project_get'
+      | 'project_update'
+      | 'project_dispatcher_preview'
+      | 'work_claim';
+    evidence_offset?: number;
+  } | null;
+}
+/** Trusted diagnostic metadata only; it never grants review authority. */
+export interface ReviewProgressRecord {
+  project_id: string;
+  ticket_id: string;
+  submission_id: string;
+  requirements_revision: number;
+  ticket_revision: number;
+  source: 'shared' | 'standalone';
+  instance_id: string;
+  reviewer_id: string;
+  generation: string | null;
+  attempt_id: string | null;
+  state: Exclude<ReviewProgress['state'], 'unknown'>;
+  reason: ReviewProgressReason;
+  observed_at: string;
+  progress_at: string | null;
+  lease_expires_at: string | null;
+  decision: 'approve' | 'request_changes' | null;
+  review_id: string | null;
+  evidence_offset: number | null;
+}
+export type ReviewProgressObservation = ReviewProgressRecord & { begin_attempt?: boolean };
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
   id: string;
@@ -674,6 +766,14 @@ export interface Query<T> {
   offset?: number;
 }
 export interface Reader {
+  reviewProgress?(projectId: string, ticketId: string): Promise<ReviewProgressRecord | null>;
+  reviewTargets?(
+    reviewerId?: string | null,
+    target?: string | null,
+    now?: number,
+    projectId?: string,
+  ): Promise<ReviewHostTarget[]>;
+  reviewTargetChecks?(projectId: string, targets?: string[]): Promise<ReviewTargetCheck[]>;
   reviewWatchers?(projectId: string): Promise<ReviewWatcher[]>;
   pendingReviewCount?(projectId: string): Promise<number>;
   reviewDispatch?(projectId: string): Promise<ReviewDispatch | null>;
@@ -708,6 +808,9 @@ export interface Reader {
   find<K extends Table>(table: K, query?: Query<Tables[K]>): Promise<Tables[K][]>;
 }
 export interface Transaction extends Reader {
+  setReviewProgress?(progress: ReviewProgressRecord): Promise<void>;
+  setReviewTarget?(target: ReviewHostTarget, heartbeat?: boolean): Promise<void>;
+  setReviewTargetCheck?(check: ReviewTargetCheck): Promise<void>;
   setReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** null/null disables; an unchanged association preserves generation and health. */
   setReviewDispatch?(
@@ -733,6 +836,12 @@ export interface Transaction extends Reader {
   remove<K extends Table>(table: K, id: string): Promise<void>;
 }
 export interface StorageAdapter extends Reader {
+  /** False when the observed submission, route or attempt has already been replaced. */
+  observeReviewProgress?(observation: ReviewProgressObservation): Promise<boolean>;
+  publishReviewTarget?(target: ReviewHostTarget): Promise<void>;
+  /** Refresh only the current online owner, without renewing path checks. */
+  heartbeatReviewTarget?(target: ReviewHostTarget): Promise<void>;
+  recordReviewTargetCheck?(check: ReviewTargetCheck): Promise<void>;
   observeReviewWatcher?(observation: ReviewWatcherObservation): Promise<void>;
   /** False when enrollment changed or was disabled before this host update. */
   heartbeatReviewDispatch?(

@@ -174,9 +174,12 @@ export async function evaluateWakes(tx: Transaction, project: Project, raw: unkn
         !row.condition.types.includes(event.type)
       )
         continue;
-      const observed = fingerprint(event.data);
-      if (row.observed[event.type] === observed) continue;
-      row.observed[event.type] = observed;
+      // Each release ends a distinct claim, even when its reason is identical.
+      if (event.type !== 'work.released') {
+        const observed = fingerprint(event.data);
+        if (row.observed[event.type] === observed) continue;
+        row.observed[event.type] = observed;
+      }
       const reason = row.pending.find((item) => item.kind === 'event' && item.code === event.type);
       if (reason?.kind === 'event') {
         reason.last_seq = event.seq;
