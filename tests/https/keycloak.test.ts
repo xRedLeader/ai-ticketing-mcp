@@ -1,16 +1,23 @@
-import { it } from 'node:test';
+import { it, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { createSqliteAdapters } from '../../src/adapters/sqlite.js';
+import { createAuthenticator } from '../../src/auth.js';
+import { createHttpServer } from '../../src/http.js';
+import { fixture, testEmbeddings } from '../../src/testing/contracts.js';
 // @ts-expect-error Operator script is plain Node ESM.
 import { checkProductionConfig } from '../../scripts/check-production.mjs';
 
 async function verifyAntigravityGrant(
+  t: TestContext,
   base: string,
   login: string,
   audience: string,
@@ -91,26 +98,97 @@ async function verifyAntigravityGrant(
   const sessions = await (await admin(`users/${userId}/offline-sessions/${cli.id}`)).json();
   assert.equal(sessions.length, 1);
   const refreshed = await exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
-  const jwks = createRemoteJWKSet(new URL(oidc + '/certs'));
-  for (const { access_token } of [tokens, refreshed]) {
-    const { payload } = await jwtVerify(access_token, jwks, {
-      issuer: login + '/realms/ticketing',
-      audience,
-      requiredClaims: ['sub', 'exp', 'iat'],
-    });
+  const issuer = login + '/realms/ticketing';
+  const jwksUrl = oidc + '/certs';
+  const directory = await mkdtemp(join(tmpdir(), 'ticketing-antigravity-'));
+  const adapters = createSqliteAdapters(join(directory, 'fixture.sqlite'));
+  t.after(async () => {
+    await adapters.search.close();
+    await adapters.storage.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await adapters.storage.migrate();
+  await adapters.search.configure(testEmbeddings.profile);
+  const f = await fixture(adapters, 'self');
+  await f.storage.transaction('catalog', (tx) =>
+    tx.put('actors', { ...f.worker, kind: 'human', issuer, subject: userId }),
+  );
+  await f.app.execute(f.admin.id, 'project_create', {
+    key: 'OTHER',
+    name: 'Unassigned project',
+    policy: 'self',
+    idempotency_key: randomUUID(),
+  });
+  const authenticate = await createAuthenticator(f.storage, { issuer, audience, jwksUrl });
+  const server = createHttpServer(f.app, { publicUrl: new URL(audience).origin, issuer, authenticate });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  t.after(() => new Promise<void>((done) => server.close(() => done())));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = new URL(`http://127.0.0.1:${address.port}/mcp`);
+  const jwks = createRemoteJWKSet(new URL(jwksUrl));
+  for (const [profile, { access_token }] of [
+    ['worker', tokens],
+    ['planner', refreshed],
+  ] as const) {
+    url.searchParams.set('profile', profile);
+    const { payload } = await jwtVerify(access_token, jwks, { issuer, audience });
     assert.equal(payload.sub, userId);
     assert.deepEqual(String(payload.scope).split(' ').sort(), [
       'offline_access',
       'ticketing:read',
       'ticketing:write',
     ]);
+    const client = new Client({ name: 'antigravity-fixture', version: '1' });
+    try {
+      await client.connect(
+        new StreamableHTTPClientTransport(url, {
+          requestInit: { headers: { Authorization: `Bearer ${access_token}` } },
+        }),
+      );
+      const list = await client.callTool({ name: 'project_list', arguments: {} });
+      assert.equal(list.structuredContent?.ok, true);
+      const { projects } = list.structuredContent!.data as { projects: { id: string }[] };
+      assert.deepEqual(
+        projects.map((p) => p.id),
+        [f.project.id],
+      );
+      const view = await client.callTool({ name: 'project_get', arguments: { project_id: f.project.id } });
+      assert.equal(view.structuredContent?.ok, true);
+      const { members } = view.structuredContent!.data as { members: { actor_id: string; role: string }[] };
+      assert.ok(members.some((m) => m.actor_id === f.worker.id && m.role === 'contributor'));
+      const catalog = await client.listTools();
+      assert.equal(
+        catalog.tools.some((tool) => tool.name === 'tickets_create'),
+        profile === 'planner',
+      );
+      if (profile === 'planner') {
+        const created = await client.callTool({
+          name: 'tickets_create',
+          arguments: {
+            project_id: f.project.id,
+            idempotency_key: randomUUID(),
+            tickets: [
+              {
+                title: 'Test client onboarding',
+                description: 'Verify project planning access.',
+                criteria: ['A contributor creates a ticket.'],
+              },
+            ],
+          },
+        });
+        assert.equal(created.structuredContent?.ok, true);
+      }
+    } finally {
+      await client.close();
+    }
   }
 }
 
 it(
   'imports the public production realm as the pinned non-owner Keycloak user',
   { timeout: 240000 },
-  async () => {
+  async (t) => {
     const name = `ticketing-keycloak-${randomUUID()}`;
     const staging = `${name}-prepare`;
     const volume = `${name}-staging`;
@@ -317,7 +395,7 @@ it(
         assert.ok(response.ok, `Keycloak fixture admin request failed (${response.status})`);
         return response;
       };
-      await verifyAntigravityGrant(base, login, audience, admin);
+      await verifyAntigravityGrant(t, base, login, audience, admin);
       const clients = await (await admin('clients?clientId=ai-ticketing-agent')).json();
       assert.equal(clients.length, 1);
       const credential = await (
