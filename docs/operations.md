@@ -122,7 +122,7 @@ The dedicated-proxy `scripts/check-production.mjs` command requires separate hos
 node --env-file=/srv/ticketing/private/.env --input-type=module -e 'import { prepareProductionRealm } from "./scripts/check-production.mjs"; await prepareProductionRealm(process.env.TICKETING_STATE + "/realm.json", process.env.OAUTH_AUDIENCE);'
 ```
 
-For a shared-edge deployment that supports Google Antigravity, use this command each time you generate the import. For an existing realm, also [register the callback on the live client](production-https.md#antigravity-callback).
+For a shared-edge deployment that supports Google Antigravity, use this command each time you generate the import. For an existing realm, also [register the callback and optional offline scope on the live client](production-https.md#antigravity-callback).
 
 ```sh
 node --env-file=/srv/ticketing/private/.env --input-type=module -e 'import { prepareProductionRealm } from "./scripts/check-production.mjs"; await prepareProductionRealm(process.env.TICKETING_STATE + "/realm.json", process.env.OAUTH_AUDIENCE, { antigravity: true });'

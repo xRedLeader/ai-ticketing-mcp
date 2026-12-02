@@ -29,9 +29,9 @@ Use a personal ticketing account and a project role granted by the operator. The
 
 Select **Authenticate** for the server and sign in through the browser. Change a temporary password there. If Antigravity asks for an authorization code, enter it in its authentication panel. Once connected, call `project_list` and `project_get` to verify the expected project and role. [Google Antigravity MCP documentation](https://antigravity.google/docs/cli/mcp/)
 
-If Google displays **No authorization code found**, check the authorization request's `scope` parameter and the Keycloak event reason. Antigravity CLI can request `offline_access` alongside the two ticketing scopes. The bundled client grants `ticketing:read` and `ticketing:write`. Keycloak returns `invalid_scope` to the callback before sign-in when the client requests an unassigned scope.
+Antigravity CLI requests `ticketing:read ticketing:write offline_access`. The optional `offline_access` scope lets the client refresh after browser logout. The ticketing server checks project membership on each call.
 
-For a one-time retry with ordinary ticketing access, start a fresh **Authenticate** attempt and keep its code prompt open. Copy that attempt's Keycloak authorization URL into the browser address bar. Before opening it, remove only the trailing `+offline_access` (or `%20offline_access`) from the `scope` value. Keep the state, PKCE challenge and other parameters intact. Enter the resulting code once in the same Antigravity prompt. Completing `project_list` confirms the token exchange and MCP connection.
+If Google displays **No authorization code found** and Keycloak reports `invalid_scope`, have the operator verify that the live `ai-ticketing-cli` client has `offline_access` assigned as **Optional**. Then start a fresh **Authenticate** attempt and enter the new code in that same prompt.
 
 ## Included Keycloak setup
 

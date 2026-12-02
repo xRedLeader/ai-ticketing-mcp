@@ -7,6 +7,23 @@ import { promisify } from 'node:util';
 
 const antigravityCallback = 'https://antigravity.google/oauth-callback';
 
+function clientEmitsSubject(client, scopes) {
+  const emitsSubject = (source) =>
+    Array.isArray(source?.protocolMappers) &&
+    source.protocolMappers.some(
+      (m) => m?.protocolMapper === 'oidc-sub-mapper' && m.config?.['access.token.claim'] === 'true',
+    );
+  return (
+    emitsSubject(client) ||
+    scopes.some(
+      (s) =>
+        Array.isArray(client?.defaultClientScopes) &&
+        client.defaultClientScopes.includes(s?.name) &&
+        emitsSubject(s),
+    )
+  );
+}
+
 // Messages deliberately contain field names and remedies, never supplied values or subprocess output.
 export function checkProductionConfig(env, compose, realm, { antigravity = false } = {}) {
   const errors = [];
@@ -122,11 +139,23 @@ export function checkProductionConfig(env, compose, realm, { antigravity = false
         cli.attributes?.['oauth2.device.authorization.grant.enabled'] === 'true',
       'Keycloak ai-ticketing-cli: use a public client with standard authorization-code flow, S256 PKCE and device authorization enabled.',
     );
-    if (antigravity)
+    if (antigravity) {
       fail(
         Array.isArray(cli?.redirectUris) && cli.redirectUris.includes(antigravityCallback),
         `Keycloak ai-ticketing-cli: add the exact Antigravity callback ${antigravityCallback} to Valid redirect URIs.`,
       );
+      fail(
+        Array.isArray(cli?.optionalClientScopes) &&
+          cli.optionalClientScopes.includes('offline_access') &&
+          Array.isArray(cli.defaultClientScopes) &&
+          !cli.defaultClientScopes.includes('offline_access'),
+        'Keycloak ai-ticketing-cli: assign offline_access as an optional client scope for Antigravity.',
+      );
+      fail(
+        clientEmitsSubject(cli, scopes),
+        'Keycloak ai-ticketing-cli: enable the Subject (sub) mapper for access tokens on the client or a default scope.',
+      );
+    }
     const agent = clients.find((client) => client?.clientId === 'ai-ticketing-agent');
     fail(
       agent?.publicClient === false && agent.serviceAccountsEnabled === true,
@@ -194,6 +223,16 @@ export async function prepareProductionRealm(importPath, audience, { antigravity
   if (antigravity) {
     const cli = realm.clients.find((client) => client.clientId === 'ai-ticketing-cli');
     cli.redirectUris = [...new Set([...cli.redirectUris, antigravityCallback])];
+    cli.optionalClientScopes = [...new Set([...(cli.optionalClientScopes ?? []), 'offline_access'])];
+    if (!clientEmitsSubject(cli, realm.clientScopes)) {
+      cli.protocolMappers ??= [];
+      cli.protocolMappers.push({
+        name: 'ticketing-subject',
+        protocol: 'openid-connect',
+        protocolMapper: 'oidc-sub-mapper',
+        config: { 'access.token.claim': 'true' },
+      });
+    }
   }
   // Only public template fields may enter the container-readable import, never a current realm export.
   const content =
@@ -227,6 +266,7 @@ export async function prepareProductionRealm(importPath, audience, { antigravity
         'pkce.code.challenge.method',
         'oauth2.device.authorization.grant.enabled',
         'defaultClientScopes',
+        'optionalClientScopes',
         'serviceAccountsEnabled',
       ],
       2,

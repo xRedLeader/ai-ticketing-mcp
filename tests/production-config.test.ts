@@ -283,9 +283,17 @@ it('checks exact production identities, assigned realm audience, private ports a
     await prepareProductionRealm(importPath, env.OAUTH_AUDIENCE);
     assert.deepEqual(JSON.parse(await readFile(importPath, 'utf8')), realm);
     const expected = structuredClone(realm);
-    expected.clients
-      .find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli')
-      .redirectUris.push(callback);
+    const expectedCli = expected.clients.find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli');
+    expectedCli.redirectUris.push(callback);
+    expectedCli.optionalClientScopes = ['offline_access'];
+    expectedCli.protocolMappers = [
+      {
+        name: 'ticketing-subject',
+        protocol: 'openid-connect',
+        protocolMapper: 'oidc-sub-mapper',
+        config: { 'access.token.claim': 'true' },
+      },
+    ];
     const stale = structuredClone(realm);
     stale.clients
       .find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli')
@@ -307,6 +315,25 @@ it('checks exact production identities, assigned realm audience, private ports a
     );
     assert.deepEqual(JSON.parse(await readFile(importPath, 'utf8')), expected);
     assert.deepEqual(checkProductionConfig(env, compose, expected, { antigravity: true }), []);
+    const noSubject = structuredClone(expected);
+    noSubject.clients.find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli').protocolMappers =
+      [];
+    assert.ok(
+      checkProductionConfig(env, compose, noSubject, { antigravity: true }).some((message: string) =>
+        message.includes('Subject (sub)'),
+      ),
+    );
+    for (const assignment of ['missing', 'default', 'both']) {
+      const exported = structuredClone(expected);
+      const cli = exported.clients.find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli');
+      if (assignment !== 'both') delete cli.optionalClientScopes;
+      if (assignment !== 'missing') cli.defaultClientScopes.push('offline_access');
+      assert.ok(
+        checkProductionConfig(env, compose, exported, { antigravity: true }).some((error: string) =>
+          error.includes('assign offline_access as an optional client scope'),
+        ),
+      );
+    }
     assert.deepEqual(JSON.parse(await readFile(exportPath, 'utf8')), stale);
     for (const { imported, exported, args } of [
       { imported: null, exported: realm, args: [] },

@@ -60,13 +60,15 @@ For a deployment that supports Google Antigravity, include `--antigravity` every
 node --env-file=.env scripts/check-production.mjs --prepare-realm --antigravity
 ```
 
-This adds `https://antigravity.google/oauth-callback` to the public `ai-ticketing-cli` client alongside its loopback callbacks. Keycloak skips startup import when the realm already exists. For an existing realm, also add that exact URL under **Clients → ai-ticketing-cli → Settings → Valid redirect URIs**, save, and take a fresh private realm export. The following command checks both the generated import and that export.
+This registers `https://antigravity.google/oauth-callback` on the public `ai-ticketing-cli` client and assigns the built-in `offline_access` scope as **Optional**. Clients requesting it can refresh access after browser logout, subject to the realm's offline session limits.
+
+Keycloak skips startup import for an existing realm. In **Clients → ai-ticketing-cli → Settings → Valid redirect URIs**, add the exact callback and save. In that client's **Client scopes**, add `offline_access` with assignment type **Optional**. The MCP also needs the user's immutable Keycloak ID in the access token's `sub` claim. If the client or a default scope does not already supply it, add the **Subject (sub)** mapper to the client's dedicated scope and enable **Add to access token**. The generated import includes this mapper. Take a fresh private realm export. The following command checks both the generated import and the export.
 
 ```sh
 node --env-file=.env scripts/check-production.mjs --antigravity --realm-file .local/current-realm.json
 ```
 
-To remove access through this callback, remove the URL from the live client and regenerate the import without `--antigravity`. [Antigravity client setup](authentication.md#connect-google-antigravity)
+To disable the integration, remove the callback and optional scope assignment from the live client and regenerate the import without `--antigravity`. Revoke existing offline sessions for the client in Keycloak if previously issued refresh tokens must stop working. [Antigravity client setup](authentication.md#connect-google-antigravity)
 
 ## Smoke checks
 

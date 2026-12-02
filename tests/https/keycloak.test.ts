@@ -1,7 +1,7 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,6 +9,103 @@ import { promisify } from 'node:util';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 // @ts-expect-error Operator script is plain Node ESM.
 import { checkProductionConfig } from '../../scripts/check-production.mjs';
+
+async function verifyAntigravityGrant(
+  base: string,
+  login: string,
+  audience: string,
+  admin: (path: string, init?: RequestInit) => Promise<Response>,
+) {
+  const username = 'antigravity-fixture';
+  const password = randomBytes(32).toString('hex');
+  const created = await admin('users', {
+    method: 'POST',
+    body: JSON.stringify({
+      username,
+      firstName: 'Fixture',
+      lastName: 'User',
+      email: 'user@example.invalid',
+      emailVerified: true,
+      enabled: true,
+      credentials: [{ type: 'password', value: password, temporary: false }],
+    }),
+  });
+  const userId = new URL(created.headers.get('location')!).pathname.split('/').at(-1);
+  const clientId = 'ai-ticketing-cli';
+  const redirectUri = 'https://antigravity.google/oauth-callback';
+  const verifier = randomBytes(32).toString('base64url');
+  const state = randomUUID();
+  const oidc = base + '/realms/ticketing/protocol/openid-connect';
+  const params = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    resource: audience,
+    state,
+    response_type: 'code',
+    scope: 'ticketing:read ticketing:write offline_access',
+    code_challenge_method: 'S256',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+  });
+  const form = await fetch(oidc + '/auth?' + params, { redirect: 'manual' });
+  assert.equal(form.status, 200, 'The native scope request must reach the login form');
+  const tag = (await form.text()).match(/<form\b[^>]*\bid="kc-form-login"[^>]*>/)?.[0];
+  const action = tag?.match(/\baction="([^"]+)"/)?.[1];
+  assert.ok(action);
+  const formUrl = new URL(action.replaceAll('&amp;', '&'));
+  assert.equal(formUrl.origin, login);
+  // The production hostname belongs to the fixture. Submit only to the local container.
+  const signedIn = await fetch(base + formUrl.pathname + formUrl.search, {
+    method: 'POST',
+    redirect: 'manual',
+    body: new URLSearchParams({ username, password }),
+    headers: {
+      Cookie: form.headers
+        .getSetCookie()
+        .map((c) => c.split(';')[0])
+        .join('; '),
+    },
+  });
+  assert.equal(signedIn.status, 302);
+  const callback = new URL(signedIn.headers.get('location')!);
+  assert.equal(callback.origin + callback.pathname, redirectUri);
+  assert.equal(callback.searchParams.get('state'), state);
+  const code = callback.searchParams.get('code');
+  assert.ok(code);
+  const exchange = async (fields: Record<string, string>) => {
+    const response = await fetch(oidc + '/token', {
+      method: 'POST',
+      redirect: 'error',
+      body: new URLSearchParams({ client_id: clientId, ...fields }),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const tokens = await exchange({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: redirectUri,
+    code_verifier: verifier,
+  });
+  assert.equal(typeof tokens.refresh_token, 'string');
+  const [cli] = await (await admin('clients?clientId=' + clientId)).json();
+  const sessions = await (await admin(`users/${userId}/offline-sessions/${cli.id}`)).json();
+  assert.equal(sessions.length, 1);
+  const refreshed = await exchange({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+  const jwks = createRemoteJWKSet(new URL(oidc + '/certs'));
+  for (const { access_token } of [tokens, refreshed]) {
+    const { payload } = await jwtVerify(access_token, jwks, {
+      issuer: login + '/realms/ticketing',
+      audience,
+      requiredClaims: ['sub', 'exp', 'iat'],
+    });
+    assert.equal(payload.sub, userId);
+    assert.deepEqual(String(payload.scope).split(' ').sort(), [
+      'offline_access',
+      'ticketing:read',
+      'ticketing:write',
+    ]);
+  }
+}
 
 it(
   'imports the public production realm as the pinned non-owner Keycloak user',
@@ -132,7 +229,7 @@ it(
         await writeFile(privatePath, 'fixture-private-export', { mode: 0o600 });
         await rm(path);
         await symlink('current-realm.json', path);
-        await prepareProductionRealm(path, ${JSON.stringify(audience)});
+          await prepareProductionRealm(path, ${JSON.stringify(audience)}, { antigravity: true });
         assert.equal((await lstat(path)).isFile(), true);
         assert.equal((await stat(path)).uid, 0);
         assert.equal((await stat(path)).mode & 0o777, 0o644);
@@ -220,6 +317,7 @@ it(
         assert.ok(response.ok, `Keycloak fixture admin request failed (${response.status})`);
         return response;
       };
+      await verifyAntigravityGrant(base, login, audience, admin);
       const clients = await (await admin('clients?clientId=ai-ticketing-agent')).json();
       assert.equal(clients.length, 1);
       const credential = await (
