@@ -5,8 +5,10 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
+const antigravityCallback = 'https://antigravity.google/oauth-callback';
+
 // Messages deliberately contain field names and remedies, never supplied values or subprocess output.
-export function checkProductionConfig(env, compose, realm) {
+export function checkProductionConfig(env, compose, realm, { antigravity = false } = {}) {
   const errors = [];
   const fail = (condition, message) => {
     if (!condition) errors.push(message);
@@ -120,6 +122,11 @@ export function checkProductionConfig(env, compose, realm) {
         cli.attributes?.['oauth2.device.authorization.grant.enabled'] === 'true',
       'Keycloak ai-ticketing-cli: use a public client with standard authorization-code flow, S256 PKCE and device authorization enabled.',
     );
+    if (antigravity)
+      fail(
+        Array.isArray(cli?.redirectUris) && cli.redirectUris.includes(antigravityCallback),
+        `Keycloak ai-ticketing-cli: add the exact Antigravity callback ${antigravityCallback} to Valid redirect URIs.`,
+      );
     const agent = clients.find((client) => client?.clientId === 'ai-ticketing-agent');
     fail(
       agent?.publicClient === false && agent.serviceAccountsEnabled === true,
@@ -172,7 +179,7 @@ export function checkProductionConfig(env, compose, realm) {
   return errors;
 }
 
-export async function prepareProductionRealm(importPath, audience) {
+export async function prepareProductionRealm(importPath, audience, { antigravity = false } = {}) {
   const realm = JSON.parse(await readFile('deploy/keycloak-realm.json', 'utf8'));
   const mapper = realm.clientScopes
     ?.find((scope) => scope.name === 'ticketing:read')
@@ -184,6 +191,10 @@ export async function prepareProductionRealm(importPath, audience) {
       'Realm template: restore the ticketing:read audience mapper before preparing the production import.',
     );
   mapper.config['included.custom.audience'] = audience;
+  if (antigravity) {
+    const cli = realm.clients.find((client) => client.clientId === 'ai-ticketing-cli');
+    cli.redirectUris = [...new Set([...cli.redirectUris, antigravityCallback])];
+  }
   // Only public template fields may enter the container-readable import, never a current realm export.
   const content =
     JSON.stringify(
@@ -237,12 +248,13 @@ async function main() {
   if (
     args.some(
       (arg, i) =>
-        !['--prepare-realm', '--live', '--realm-file'].includes(arg) && args[i - 1] !== '--realm-file',
+        !['--prepare-realm', '--live', '--realm-file', '--antigravity'].includes(arg) &&
+        args[i - 1] !== '--realm-file',
     ) ||
     (args.includes('--realm-file') && !args[args.indexOf('--realm-file') + 1])
   )
     throw new Error(
-      'Usage: node --env-file=.env scripts/check-production.mjs [--prepare-realm] [--realm-file PRIVATE_EXPORT.json] [--live]',
+      'Usage: node --env-file=.env scripts/check-production.mjs [--prepare-realm] [--realm-file PRIVATE_EXPORT.json] [--antigravity] [--live]',
     );
   let errors = checkProductionConfig(process.env);
   if (errors.length) {
@@ -251,8 +263,9 @@ async function main() {
     return;
   }
   const importPath = resolve('.local/keycloak-realm.production.json');
+  const realmOptions = { antigravity: args.includes('--antigravity') };
   if (args.includes('--prepare-realm')) {
-    await prepareProductionRealm(importPath, process.env.OAUTH_AUDIENCE);
+    await prepareProductionRealm(importPath, process.env.OAUTH_AUDIENCE, realmOptions);
     process.stdout.write(
       'Prepared public production realm import. Existing Keycloak realms are not overwritten by startup import.\n',
     );
@@ -271,8 +284,9 @@ async function main() {
       'Cannot read realm JSON. Run --prepare-realm to create the required mounted import for both new and existing installations; existing realms additionally require --realm-file with a private current export.',
     );
   }
-  errors = checkProductionConfig(process.env, undefined, importRealm);
-  if (args.includes('--realm-file')) errors.push(...checkProductionConfig(process.env, undefined, realm));
+  errors = checkProductionConfig(process.env, undefined, importRealm, realmOptions);
+  if (args.includes('--realm-file'))
+    errors.push(...checkProductionConfig(process.env, undefined, realm, realmOptions));
   if (errors.length) throw new Error(errors.join('\n'));
   try {
     const { stdout } = await promisify(execFile)(

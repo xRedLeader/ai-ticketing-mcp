@@ -122,6 +122,12 @@ The dedicated-proxy `scripts/check-production.mjs` command requires separate hos
 node --env-file=/srv/ticketing/private/.env --input-type=module -e 'import { prepareProductionRealm } from "./scripts/check-production.mjs"; await prepareProductionRealm(process.env.TICKETING_STATE + "/realm.json", process.env.OAUTH_AUDIENCE);'
 ```
 
+For a shared-edge deployment that supports Google Antigravity, use this command each time you generate the import. For an existing realm, also [register the callback on the live client](production-https.md#antigravity-callback).
+
+```sh
+node --env-file=/srv/ticketing/private/.env --input-type=module -e 'import { prepareProductionRealm } from "./scripts/check-production.mjs"; await prepareProductionRealm(process.env.TICKETING_STATE + "/realm.json", process.env.OAUTH_AUDIENCE, { antigravity: true });'
+```
+
 Build the application image first, then the reviewer and Headroom images. Set `"reviewProxy": "headroom"` in the private host config. Set its ledger to `/var/lib/ticketing-review/ledger.sqlite`, workspace root to `/srv/review-projects`, and executable to `/usr/local/bin/codex`. Make the config and approved evidence readable by container UID 1000 while keeping host access restricted. The reviewer and Headroom share a network namespace. Headroom listens on loopback and uses passthrough mode to preserve review evidence. Its port is private. The Codex credential volume is separate from ticket and evidence storage.
 
 Use the same Compose project, environment file and overlays for every command. For example, from the repository root, replace the private environment path below and retain the deployment's existing project name. Add `--profile local-ai` to the function if using the bundled Ollama embedding service.

@@ -12,6 +12,23 @@ The HTTP resource is `${PUBLIC_URL}/mcp`. Tokens must match the configured issue
 
 The server exposes RFC 9728 resource metadata at `/.well-known/oauth-protected-resource/mcp` and advertises the authorization server in authentication challenges. It accepts signed JWT access tokens using RS256, PS256, or ES256 and caches signing keys through `jose`. Opaque access tokens require a custom authenticator; they are not silently accepted.
 
+### Connect Google Antigravity
+
+Use a personal ticketing account and a project role granted by the operator. The operator must first [enable the Antigravity callback](production-https.md#antigravity-callback). Merge the example into the client's `mcp_config.json` and replace `serverUrl` with the hosted MCP endpoint.
+
+```json
+{
+  "mcpServers": {
+    "ai-ticketing": {
+      "serverUrl": "https://tickets.example.com/mcp",
+      "oauth": { "clientId": "ai-ticketing-cli" }
+    }
+  }
+}
+```
+
+Select **Authenticate** for the server and sign in through the browser. Change a temporary password there. If Antigravity asks for an authorization code, enter it in its authentication panel. Once connected, call `project_list` and `project_get` to verify the expected project and role. [Google Antigravity MCP documentation](https://antigravity.google/docs/cli/mcp/)
+
 ## Included Keycloak setup
 
 Start the `auth` Compose profile. Sign in to the administration console with `admin` and the generated `KEYCLOAK_ADMIN_PASSWORD` from your private `.env`, then select the `ticketing` realm.
