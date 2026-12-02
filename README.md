@@ -51,7 +51,7 @@ For real users and agents, follow [identity and client setup](docs/authenticatio
 
 ## The work loop
 
-1. `project_list` discovers authorized projects; select worker (default), executor, planner, reviewer, or full profile for the task.
+1. Connect to `/mcp` and call `project_list` to discover authorized projects. Use `profile_tool` on the same connection to find tools for planning, execution, research, review, or administration.
 2. `work_claim` selects and claims work atomically. Use the returned requirements, instructions, policy, blockers, credentials, and revision before issuing other ticket reads.
 3. Follow required omission references before resumed work or review. Use fresh `ticket_context` after reconnecting: claim retry receipts describe the original claim. Resume packets preserve earlier checkpoint decisions, changes since the last checkpoint, and execution outcomes with scoped artifact identities. Follow every `required_before:execution` reference, paging `ticket_history` until `has_more` is false; large requirements or blockers return a concrete budget error rather than truncated text. Artifact contents require the executor or full profile's `artifact_read` when the outcome and identity are insufficient.
 4. `ticket_checkpoint` persists progress and returns the next ticket revision. Heartbeat at least every three minutes.
@@ -60,7 +60,9 @@ For real users and agents, follow [identity and client setup](docs/authenticatio
 
 Use a fresh `idempotency_key` for each logical mutation, reusing it only for an identical retry. Use the latest returned revision for edits and submission. After requirements, authority, or a lease changes, read the current state and reconcile before continuing. A changed requirement revokes claims and invalidates affected approvals.
 
-Use `stdio --profile executor` or `/mcp?profile=executor` for registered script execution with bounded waits and exact artifact evidence. Connect with `stdio --profile planner` or `/mcp?profile=reviewer`; OAuth tokens still target `/mcp`. Profiles select tools without changing permissions. Lists and mutation receipts are compact; fetch full current state through `ticket_get` or `project_get`. Existing clients should review the [changed defaults](docs/mcp.md#changed-defaults). The [SDK maintenance example](examples/claim-maintenance.ts) renews ownership independently every two minutes and catches up change pages between model turns, retaining keys across identical retries.
+On HTTP, `profile_tool` with `{"name":"planner.tickets_create"}` describes ticket creation. Supply `args` to execute it. Clients can also select a fixed catalog with `/mcp?profile=executor` or `stdio --profile executor`. OAuth tokens target `/mcp`, and project memberships determine access. [MCP tools and profiles](docs/mcp.md#capability-profiles)
+
+Lists and mutation receipts are compact. Fetch current state through `ticket_get` or `project_get`. The [SDK maintenance example](examples/claim-maintenance.ts) renews ownership every two minutes and catches up change pages between model turns, retaining keys across identical retries.
 
 The [client context manifest example](docs/client-context-manifest.md) reuses exact locally retained requirements, required checkpoint history and artifact bytes after authorized revalidation. Fresh clients and reconnects perform complete reads.
 

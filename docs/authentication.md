@@ -29,7 +29,7 @@ Use a personal ticketing account and a project role granted by the operator. The
 
 Select **Authenticate** for the server and sign in through the browser. Change a temporary password there. If Antigravity asks for an authorization code, enter it in its authentication panel. Once connected, call `project_list` and `project_get` to verify the expected project and role. [Google Antigravity MCP documentation](https://antigravity.google/docs/cli/mcp/)
 
-Contributors can create tickets in their assigned projects. To plan work, set `serverUrl` to `https://tickets.example.com/mcp?profile=planner` with your host and reconnect. The default worker profile handles execution. The planner profile exposes `tickets_create`, ticket updates, dependencies, and milestones. Choosing a profile preserves project memberships and the OAuth audience remains the unqueried `/mcp` URL.
+Keep `serverUrl` at `/mcp` for both planning and execution. Contributors can create tickets in their assigned projects through `profile_tool`. Supply `{"name":"planner"}` to list planning tools, then `{"name":"planner.tickets_create"}` to inspect the input schema. Call the same name with `args` to create the tickets. The same connection and OAuth token work for all three calls. [On-demand tools](mcp.md#capability-profiles)
 
 Antigravity CLI requests `ticketing:read ticketing:write offline_access`. The optional `offline_access` scope lets the client refresh after browser logout. The ticketing server checks project membership on each call.
 

@@ -334,9 +334,12 @@ async function runWorkflow(workflow: any, scenario: number) {
     const client = new Client({ name: `protocol-reference-${role}`, version: '1.0.0' });
     clients.push(client);
     await client.connect(
-      new StreamableHTTPClientTransport(new URL(`${base}/mcp?profile=${role}`), {
-        requestInit: { headers: { Authorization: `Bearer reference-${role}` } },
-      }),
+      new StreamableHTTPClientTransport(
+        new URL(!baseline && role === 'worker' ? `${base}/mcp` : `${base}/mcp?profile=${role}`),
+        {
+          requestInit: { headers: { Authorization: `Bearer reference-${role}` } },
+        },
+      ),
     );
     const discovery = await client.listTools();
     const inputCatalog = discovery.tools.map(({ name, description, inputSchema }: any) => ({

@@ -193,6 +193,7 @@ export function createHttpServer(app: Application, config: HttpConfig) {
       const mcp = createMcpServer(app, principal, profile, {
         signal: disconnect.signal,
         beginRunWait: () => beginRunWait(principal.actorId),
+        onDemand: profiles.length === 0,
       });
       const transport = new NodeStreamableHTTPServerTransport({
         sessionIdGenerator: undefined,

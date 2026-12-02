@@ -1,8 +1,9 @@
 import { McpServer, ResourceTemplate, type ServerContext } from '@modelcontextprotocol/server';
+import { z } from 'zod';
 import type { Application } from './application.js';
 import { DomainError, ensure } from './contracts.js';
-import { schemas, descriptions, readOperations, type Input } from './schemas.js';
-import { toolOutputSchema } from './result-schemas.js';
+import { schemas, descriptions, readOperations, type Input, type Operation } from './schemas.js';
+import { toolOutputSchema, toolResultEnvelope } from './result-schemas.js';
 import { parseMcpProfile, profileOperations, type McpProfile } from './profiles.js';
 import { serializeSuccessEnvelope } from './envelope.js';
 import { readWorkerAdvice } from './worker-guidance.js';
@@ -10,6 +11,12 @@ import defaultWorkerGuide from './worker-advice.json' with { type: 'json' };
 import { timePhase } from './server-timing.js';
 
 const artifactReadWithoutReview = schemas.artifact_read.omit({ ticket_id: true });
+const operationSchema = (operation: Operation, profile: McpProfile) =>
+  operation === 'artifact_read' && profile !== 'reviewer' ? artifactReadWithoutReview : schemas[operation];
+// The default MCP dialect is JSON Schema 2020-12. Keep all constraints and omit its repeated URL.
+const compactWorkerSchemas = new Map(
+  profileOperations.worker.map((op) => [op, schemas[op].meta({ $schema: undefined })] as const),
+);
 
 export interface Principal {
   actorId: string;
@@ -19,13 +26,15 @@ export function createMcpServer(
   app: Application,
   principal: Principal,
   profile: McpProfile = 'worker',
-  transport?: { signal: AbortSignal; beginRunWait: () => () => void } | { workerGuideFile: string },
+  transport?:
+    { signal: AbortSignal; beginRunWait: () => () => void; onDemand?: boolean } | { workerGuideFile: string },
 ) {
   profile = parseMcpProfile(profile);
   const http = transport && 'signal' in transport ? transport : undefined;
-  const profileHint =
-    `Current profile is ${profile}. Use planner to create tickets, worker to claim work, executor to run recipes, researcher for spikes, reviewer for decisions, or full for all tools. ` +
-    `For planner, reconnect with ${http ? '/mcp?profile=planner' : 'stdio --profile planner'} and refresh the tool list. If the client requires user configuration, give the user that setting. Project roles and OAuth scopes still apply.`;
+  const profileHint = http?.onDemand
+    ? 'Worker tools are loaded. Use profile_tool on this connection for planner (create tickets), executor (runs), researcher (spikes), reviewer (decisions), or full (all tools). Inspect planner.tickets_create by name, then supply args to call it. Project roles and OAuth scopes still apply.'
+    : `Current profile is ${profile}. Use planner to create tickets, worker to claim work, executor to run recipes, researcher for spikes, reviewer for decisions, or full for all tools. ` +
+      `For planner, reconnect with ${http ? '/mcp?profile=planner' : 'stdio --profile planner'} and refresh the tool list. If the client requires user configuration, give the user that setting. Project roles and OAuth scopes still apply.`;
   const guideFile =
     profile === 'worker' && transport && 'workerGuideFile' in transport
       ? transport.workerGuideFile
@@ -77,18 +86,93 @@ export function createMcpServer(
   );
   const requireRead = () =>
     ensure(principal.scopes.has('ticketing:read'), 'INSUFFICIENT_SCOPE', 'ticketing:read scope is required.');
+  function success(data: unknown) {
+    const { text, structuredContent } = timePhase('serialization_ms', () => {
+      const text = serializeSuccessEnvelope(data);
+      return { text, structuredContent: JSON.parse(text) };
+    });
+    app.recordReferenceTokens?.('result', text);
+    return { structuredContent, content: [{ type: 'text' as const, text }] };
+  }
+  function failure(error: unknown) {
+    const safe =
+      error instanceof DomainError
+        ? error
+        : new DomainError(
+            'INTERNAL_ERROR',
+            'The operation failed. Retry with the same idempotency key or contact the operator.',
+          );
+    const structuredContent = {
+      ok: false,
+      data: null,
+      error: { code: safe.code, message: safe.message, details: safe.details as Record<string, any> },
+    };
+    const text = timePhase('serialization_ms', () => JSON.stringify(structuredContent));
+    app.recordReferenceTokens?.('result', text);
+    return { isError: true, structuredContent, content: [{ type: 'text' as const, text }] };
+  }
+  async function callOperation(
+    operation: Operation,
+    input: unknown,
+    context: ServerContext,
+    view: McpProfile,
+  ) {
+    let endWait: (() => void) | undefined;
+    try {
+      requireRead();
+      if (!readOperations.has(operation))
+        ensure(
+          principal.scopes.has('ticketing:write'),
+          'INSUFFICIENT_SCOPE',
+          'ticketing:write scope is required.',
+        );
+      if (
+        guideFile &&
+        !readOperations.has(operation) &&
+        operation !== 'work_heartbeat' &&
+        operation !== 'work_release' &&
+        (await currentGuide()) !== deliveredGuide
+      )
+        throw new DomainError(
+          'WORKER_GUIDE_REQUIRED',
+          'Read ticketing://guide or call project_list for the current worker guide before retrying. This operation was not executed.',
+        );
+      if (operation === 'run_wait' && http) {
+        http.signal.throwIfAborted();
+        endWait = http.beginRunWait();
+      }
+      const result = await app.execute(
+        principal.actorId,
+        operation,
+        input,
+        view,
+        context.mcpReq._meta?.['ticketing/context-manifest'] === true,
+        operation === 'run_wait' ? http?.signal : undefined,
+      );
+      const guide = guideFile && operation === 'project_list' ? await currentGuide() : undefined;
+      let data = result;
+      if (guide) data = { ...(result as object), worker_guide: guide };
+      else if (operation === 'project_list' && !(input as Input<'project_list'>).offset)
+        data = { ...(result as object), profile_hint: profileHint };
+      const reply = success(data);
+      if (guide) deliveredGuide = guide;
+      return reply;
+    } catch (error) {
+      return failure(error);
+    } finally {
+      endWait?.();
+    }
+  }
   for (const operation of profileOperations[profile]) {
+    const schema = operationSchema(operation, profile);
     server.registerTool(
       operation,
       {
         description:
-          operation === 'project_list' && !guideFile
+          operation === 'project_list' && !guideFile && !http?.onDemand
             ? descriptions[operation] + ' Includes profile switching guidance.'
             : descriptions[operation],
-        inputSchema:
-          operation === 'artifact_read' && profile !== 'reviewer'
-            ? artifactReadWithoutReview
-            : schemas[operation],
+        inputSchema: http?.onDemand ? (compactWorkerSchemas.get(operation) ?? schema) : schema,
         outputSchema: toolOutputSchema(operation, !!guideFile),
         annotations: {
           readOnlyHint: readOperations.has(operation),
@@ -98,78 +182,56 @@ export function createMcpServer(
             operation === 'search' || operation === 'ticket_context' || operation === 'ticket_github_refresh',
         },
       },
-      async (input: unknown, context: ServerContext) => {
+      (input: unknown, context: ServerContext) => {
         app.recordReferenceTokens?.('request', JSON.stringify({ operation, input }));
-        let endWait: (() => void) | undefined;
+        return callOperation(operation, input, context, profile);
+      },
+    );
+  }
+  if (http?.onDemand) {
+    server.registerTool(
+      'profile_tool',
+      {
+        description: 'List a profile or inspect profile.tool. Supply args to call it.',
+        inputSchema: z.strictObject({ name: z.string(), args: z.record(z.string(), z.unknown()).optional() }),
+        outputSchema: toolResultEnvelope(z.unknown()),
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      async ({ name, args }, context) => {
+        app.recordReferenceTokens?.(
+          'request',
+          JSON.stringify({ operation: 'profile_tool', input: { name, args } }),
+        );
         try {
           requireRead();
-          if (!readOperations.has(operation))
-            ensure(
-              principal.scopes.has('ticketing:write'),
-              'INSUFFICIENT_SCOPE',
-              'ticketing:write scope is required.',
-            );
-          if (
-            guideFile &&
-            !readOperations.has(operation) &&
-            operation !== 'work_heartbeat' &&
-            operation !== 'work_release' &&
-            (await currentGuide()) !== deliveredGuide
-          )
-            throw new DomainError(
-              'WORKER_GUIDE_REQUIRED',
-              'Read ticketing://guide or call project_list for the current worker guide before retrying. This operation was not executed.',
-            );
-          if (operation === 'run_wait' && http) {
-            http.signal.throwIfAborted();
-            endWait = http.beginRunWait();
+          const [group, tool, ...rest] = name.split('.');
+          const view = parseMcpProfile(group);
+          const operations = profileOperations[view];
+          if (tool === undefined) {
+            ensure(args === undefined, 'INVALID_INPUT', 'Use profile.tool to supply args.');
+            return success({ profile: view, tools: operations });
           }
-          const result = await app.execute(
-            principal.actorId,
-            operation,
-            input,
-            profile,
-            context.mcpReq._meta?.['ticketing/context-manifest'] === true,
-            operation === 'run_wait' ? http?.signal : undefined,
-          );
-          const guide = guideFile && operation === 'project_list' ? await currentGuide() : undefined;
-          let data = result;
-          if (guide) data = { ...(result as object), worker_guide: guide };
-          else if (operation === 'project_list' && !(input as Input<'project_list'>).offset)
-            data = { ...(result as object), profile_hint: profileHint };
-          const serialized = timePhase('serialization_ms', () => {
-            const text = serializeSuccessEnvelope(data);
-            return { text, structuredContent: JSON.parse(text) };
+          const operation = operations.find((op) => op === tool);
+          ensure(operation && !rest.length, 'UNKNOWN_OPERATION', 'Unknown tool in this profile.');
+          const schema = operationSchema(operation, view);
+          if (args === undefined)
+            return success({
+              name,
+              description: descriptions[operation],
+              inputSchema: { type: 'object', ...z.toJSONSchema(schema, { io: 'input' }) },
+            });
+          const parsed = schema.safeParse(args);
+          ensure(parsed.success, 'INVALID_INPUT', 'Arguments do not match the tool schema.', {
+            issues: parsed.error?.issues,
           });
-          const { text, structuredContent } = serialized;
-          app.recordReferenceTokens?.('result', text);
-          if (guide) deliveredGuide = guide;
-          return {
-            structuredContent,
-            content: [{ type: 'text' as const, text }],
-          };
+          return await callOperation(operation, parsed.data, context, view);
         } catch (error) {
-          const safe =
-            error instanceof DomainError
-              ? error
-              : new DomainError(
-                  'INTERNAL_ERROR',
-                  'The operation failed. Retry with the same idempotency key or contact the operator.',
-                );
-          const structuredContent = {
-            ok: false,
-            data: null,
-            error: { code: safe.code, message: safe.message, details: safe.details as Record<string, any> },
-          };
-          const text = timePhase('serialization_ms', () => JSON.stringify(structuredContent));
-          app.recordReferenceTokens?.('result', text);
-          return {
-            isError: true,
-            structuredContent,
-            content: [{ type: 'text' as const, text }],
-          };
-        } finally {
-          endWait?.();
+          return failure(error);
         }
       },
     );

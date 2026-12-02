@@ -265,7 +265,7 @@ it('serves profile-specific HTTP catalogs and prompts without changing scope aut
     for (const profile of Object.keys(expected) as McpProfile[]) {
       const client = new Client({ name: `profile-${profile}`, version: '1.0.0' });
       try {
-        const suffix = profile === 'worker' ? '' : `?profile=${profile}`;
+        const suffix = `?profile=${profile}`;
         await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp${suffix}`)));
         const { tools } = await client.listTools();
         catalogs.set(profile, tools);
@@ -371,6 +371,71 @@ it('serves profile-specific HTTP catalogs and prompts without changing scope aut
       } finally {
         await client.close();
       }
+    }
+    const root = new Client({ name: 'default-profile', version: '1' });
+    try {
+      await root.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`)));
+      const { tools } = await root.listTools();
+      const router = tools.find((t) => t.name === 'profile_tool')!;
+      assert.ok(router.outputSchema);
+      assert.equal(router.annotations?.readOnlyHint, false);
+      assert.equal(router.annotations?.destructiveHint, true);
+      assert.deepEqual(tools.map((t) => t.name).sort(), [...expected.worker, 'profile_tool'].sort());
+      for (const direct of catalogs.get('worker')!) {
+        const { $schema, ...constraints } = direct.inputSchema;
+        assert.equal($schema, 'https://json-schema.org/draft/2020-12/schema');
+        assert.deepEqual(tools.find((t) => t.name === direct.name)!.inputSchema, constraints);
+      }
+      assert.ok(
+        countReferenceTokens(
+          JSON.stringify(
+            tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+          ),
+        ) <= 5000,
+      );
+      const call = (name: string, args?: Record<string, unknown>) =>
+        root.callTool({
+          name: 'profile_tool',
+          arguments: { name, args },
+        });
+      for (const direct of catalogs.get('full')!) {
+        const described = await call(`full.${direct.name}`);
+        assert.deepEqual(
+          (described.structuredContent?.data as any).inputSchema,
+          direct.inputSchema,
+          direct.name,
+        );
+      }
+      for (const group of ['reviewer', 'executor', 'planner']) {
+        const operation = group === 'planner' ? 'tickets_create' : 'artifact_read';
+        const described = await call(`${group}.${operation}`);
+        assert.deepEqual(
+          (described.structuredContent?.data as any).inputSchema,
+          catalogs.get(group)!.find((t) => t.name === operation)!.inputSchema,
+        );
+      }
+      const before = executions;
+      for (const [name, args, code] of [
+        ['planner.work_claim', undefined, 'UNKNOWN_OPERATION'],
+        ['full.profile_tool', undefined, 'UNKNOWN_OPERATION'],
+        ['planner', {}, 'INVALID_INPUT'],
+        ['planner.tickets_create', {}, 'INVALID_INPUT'],
+        [
+          'planner.tickets_create',
+          {
+            project_id: 'dc71df55-80ee-4ca1-a22d-ecdc40566c79',
+            idempotency_key: 'scope-test',
+            tickets: [{ title: 'A', description: 'B', criteria: ['C'] }],
+          },
+          'INSUFFICIENT_SCOPE',
+        ],
+      ] as const) {
+        const denied = await call(name, args);
+        assert.equal((denied.structuredContent?.error as any).code, code);
+      }
+      assert.equal(executions, before);
+    } finally {
+      await root.close();
     }
     for (const profile of ['executor', 'full', 'reviewer']) {
       const artifact = catalogs.get(profile)!.find(({ name }) => name === 'artifact_read')!;

@@ -113,24 +113,22 @@ async function verifyAntigravityGrant(
   await f.storage.transaction('catalog', (tx) =>
     tx.put('actors', { ...f.worker, kind: 'human', issuer, subject: userId }),
   );
-  await f.app.execute(f.admin.id, 'project_create', {
+  const otherProject = (await f.app.execute(f.admin.id, 'project_create', {
     key: 'OTHER',
     name: 'Unassigned project',
     policy: 'self',
     idempotency_key: randomUUID(),
-  });
+  })) as { id: string };
   const authenticate = await createAuthenticator(f.storage, { issuer, audience, jwksUrl });
   const server = createHttpServer(f.app, { publicUrl: new URL(audience).origin, issuer, authenticate });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   t.after(() => new Promise<void>((done) => server.close(() => done())));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  let url = new URL(`http://127.0.0.1:${address.port}/mcp`);
+  const url = new URL(`http://127.0.0.1:${address.port}/mcp`);
   const jwks = createRemoteJWKSet(new URL(jwksUrl));
-  for (const [profile, { access_token }] of [
-    ['worker', tokens],
-    ['planner', refreshed],
-  ] as const) {
+  for (const grant of [tokens, refreshed]) {
+    const { access_token } = grant;
     const { payload } = await jwtVerify(access_token, jwks, { issuer, audience });
     assert.equal(payload.sub, userId);
     assert.deepEqual(String(payload.scope).split(' ').sort(), [
@@ -151,12 +149,7 @@ async function verifyAntigravityGrant(
         projects: { id: string }[];
         profile_hint: string;
       };
-      if (profile === 'worker') {
-        assert.match(profile_hint, /planner to create tickets/);
-        const plannerPath = profile_hint.match(/\/mcp\?profile=planner\b/)?.[0];
-        assert.ok(plannerPath, 'The default connection must deliver the planner reconnect URL');
-        url = new URL(plannerPath, url);
-      }
+      assert.match(profile_hint, /profile_tool/);
       assert.deepEqual(
         projects.map((p) => p.id),
         [f.project.id],
@@ -166,26 +159,32 @@ async function verifyAntigravityGrant(
       const { members } = view.structuredContent!.data as { members: { actor_id: string; role: string }[] };
       assert.ok(members.some((m) => m.actor_id === f.worker.id && m.role === 'contributor'));
       const catalog = await client.listTools();
-      assert.equal(
-        catalog.tools.some((tool) => tool.name === 'tickets_create'),
-        profile === 'planner',
-      );
-      if (profile === 'planner') {
-        const created = await client.callTool({
-          name: 'tickets_create',
-          arguments: {
-            project_id: f.project.id,
-            idempotency_key: randomUUID(),
-            tickets: [
-              {
-                title: 'Test client onboarding',
-                description: 'Verify project planning access.',
-                criteria: ['A contributor creates a ticket.'],
-              },
-            ],
-          },
-        });
+      assert.ok(catalog.tools.some((tool) => tool.name === 'profile_tool'));
+      if (grant === refreshed) {
+        const call = (name: string, args?: Record<string, unknown>) =>
+          client.callTool({ name: 'profile_tool', arguments: { name, args } });
+        const planner = await call('planner');
+        const { tools } = planner.structuredContent!.data as { tools: string[] };
+        assert.ok(tools.includes('tickets_create'));
+        const operation = 'planner.tickets_create';
+        const schema = await call(operation);
+        assert.ok((schema.structuredContent!.data as any).inputSchema.properties.tickets);
+        const args = {
+          project_id: f.project.id,
+          idempotency_key: randomUUID(),
+          tickets: [
+            {
+              title: 'Test client onboarding',
+              description: 'Verify project planning access.',
+              criteria: ['A contributor creates a ticket.'],
+            },
+          ],
+        };
+        const created = await call(operation, args);
         assert.equal(created.structuredContent?.ok, true);
+        assert.deepEqual((await call(operation, args)).structuredContent, created.structuredContent);
+        const denied = await call(operation, { ...args, project_id: otherProject.id });
+        assert.equal((denied.structuredContent?.error as any).code, 'FORBIDDEN');
       }
     } finally {
       await client.close();
