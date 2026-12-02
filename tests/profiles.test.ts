@@ -175,6 +175,7 @@ it('requires delivery of the current worker guide on each connection before disp
       await server.connect(back);
       await client.connect(front);
       assert.match(client.getInstructions()!, /ticketing:\/\/guide/);
+      assert.doesNotMatch(client.getInstructions()!, /--profile/);
       assert.doesNotMatch(client.getInstructions()!, /context returned by work_claim/);
       allowListing = false;
       assert.equal(errorCode(await list()), 'FORBIDDEN');
@@ -202,6 +203,8 @@ it('requires delivery of the current worker guide on each connection before disp
         const data = reply.structuredContent?.data as { projects: unknown[]; worker_guide: string };
         assert.deepEqual(data.projects, []);
         assert.match(data.worker_guide, /Start from the verified checkpoint/);
+        assert.match(data.worker_guide, /stdio --profile planner/);
+        assert.ok(!('profile_hint' in data));
         assert.deepEqual(JSON.parse((reply.content[0] as { text: string }).text), reply.structuredContent);
       } else if (path === 'resource') {
         const resource = await client.readResource({ uri: 'ticketing://guide' });
@@ -307,11 +310,21 @@ it('serves profile-specific HTTP catalogs and prompts without changing scope aut
           }
         }
         const result = await client.callTool({ name: 'project_list', arguments: {} });
-        assert.deepEqual(result.structuredContent, { ok: true, data: { projects: [] }, error: null });
+        const { profile_hint } = result.structuredContent?.data as { profile_hint: string };
+        assert.ok(profile_hint.startsWith(`Current profile is ${profile}.`));
+        for (const other of Object.keys(expected)) assert.ok(profile_hint.includes(other));
+        assert.match(profile_hint, /planner to create tickets/);
+        assert.match(profile_hint, /\/mcp\?profile=planner/);
+        assert.match(profile_hint, /Project roles and OAuth scopes still apply/);
+        assert.ok(client.getInstructions()?.includes(profile_hint));
+        const currentGuide = await client.readResource({ uri: 'ticketing://guide' });
+        assert.ok(String(currentGuide.contents[0]?.text).includes(profile_hint));
         assert.equal(
           (result.content[0] as { text: string }).text,
-          serializeSuccessEnvelope({ projects: [] }),
+          serializeSuccessEnvelope({ projects: [], profile_hint }),
         );
+        const nextPage = await client.callTool({ name: 'project_list', arguments: { offset: 10 } });
+        assert.deepEqual(nextPage.structuredContent, { ok: true, data: { projects: [] }, error: null });
         const before = executions;
         const mutation =
           profile === 'researcher'

@@ -125,13 +125,12 @@ async function verifyAntigravityGrant(
   t.after(() => new Promise<void>((done) => server.close(() => done())));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const url = new URL(`http://127.0.0.1:${address.port}/mcp`);
+  let url = new URL(`http://127.0.0.1:${address.port}/mcp`);
   const jwks = createRemoteJWKSet(new URL(jwksUrl));
   for (const [profile, { access_token }] of [
     ['worker', tokens],
     ['planner', refreshed],
   ] as const) {
-    url.searchParams.set('profile', profile);
     const { payload } = await jwtVerify(access_token, jwks, { issuer, audience });
     assert.equal(payload.sub, userId);
     assert.deepEqual(String(payload.scope).split(' ').sort(), [
@@ -148,7 +147,16 @@ async function verifyAntigravityGrant(
       );
       const list = await client.callTool({ name: 'project_list', arguments: {} });
       assert.equal(list.structuredContent?.ok, true);
-      const { projects } = list.structuredContent!.data as { projects: { id: string }[] };
+      const { projects, profile_hint } = list.structuredContent!.data as {
+        projects: { id: string }[];
+        profile_hint: string;
+      };
+      if (profile === 'worker') {
+        assert.match(profile_hint, /planner to create tickets/);
+        const plannerPath = profile_hint.match(/\/mcp\?profile=planner\b/)?.[0];
+        assert.ok(plannerPath, 'The default connection must deliver the planner reconnect URL');
+        url = new URL(plannerPath, url);
+      }
       assert.deepEqual(
         projects.map((p) => p.id),
         [f.project.id],

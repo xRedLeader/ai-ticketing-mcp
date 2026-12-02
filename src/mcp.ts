@@ -1,7 +1,7 @@
 import { McpServer, ResourceTemplate, type ServerContext } from '@modelcontextprotocol/server';
 import type { Application } from './application.js';
 import { DomainError, ensure } from './contracts.js';
-import { schemas, descriptions, readOperations } from './schemas.js';
+import { schemas, descriptions, readOperations, type Input } from './schemas.js';
 import { toolOutputSchema } from './result-schemas.js';
 import { parseMcpProfile, profileOperations, type McpProfile } from './profiles.js';
 import { serializeSuccessEnvelope } from './envelope.js';
@@ -23,6 +23,9 @@ export function createMcpServer(
 ) {
   profile = parseMcpProfile(profile);
   const http = transport && 'signal' in transport ? transport : undefined;
+  const profileHint =
+    `Current profile is ${profile}. Use planner to create tickets, worker to claim work, executor to run recipes, researcher for spikes, reviewer for decisions, or full for all tools. ` +
+    `For planner, reconnect with ${http ? '/mcp?profile=planner' : 'stdio --profile planner'} and refresh the tool list. If the client requires user configuration, give the user that setting. Project roles and OAuth scopes still apply.`;
   const guideFile =
     profile === 'worker' && transport && 'workerGuideFile' in transport
       ? transport.workerGuideFile
@@ -53,7 +56,10 @@ export function createMcpServer(
         ? ' Keep run IDs and recover through run_get after reconnecting.'
         : ' Read changes_since with a durable cursor.');
   const currentGuide = async () =>
-    (guideFile ? workerWorkflow(await readWorkerAdvice(guideFile)) : workflows[profile]) + guideSuffix;
+    profileHint +
+    ' ' +
+    (guideFile ? workerWorkflow(await readWorkerAdvice(guideFile)) : workflows[profile]) +
+    guideSuffix;
   async function readGuide() {
     deliveredGuide = await currentGuide();
     return deliveredGuide;
@@ -62,7 +68,7 @@ export function createMcpServer(
   const instructions =
     (guideFile
       ? 'Read ticketing://guide or call project_list for the current worker guide before starting work. On WORKER_GUIDE_REQUIRED, refresh the guide and reconsider the pending action.'
-      : workflows[profile]) + safety;
+      : profileHint + ' ' + workflows[profile]) + safety;
   const server = new McpServer(
     { name: 'ai-ticketing-mcp', version: '2.0.0' },
     {
@@ -75,7 +81,10 @@ export function createMcpServer(
     server.registerTool(
       operation,
       {
-        description: descriptions[operation],
+        description:
+          operation === 'project_list' && !guideFile
+            ? descriptions[operation] + ' Includes profile switching guidance.'
+            : descriptions[operation],
         inputSchema:
           operation === 'artifact_read' && profile !== 'reviewer'
             ? artifactReadWithoutReview
@@ -124,10 +133,12 @@ export function createMcpServer(
             operation === 'run_wait' ? http?.signal : undefined,
           );
           const guide = guideFile && operation === 'project_list' ? await currentGuide() : undefined;
+          let data = result;
+          if (guide) data = { ...(result as object), worker_guide: guide };
+          else if (operation === 'project_list' && !(input as Input<'project_list'>).offset)
+            data = { ...(result as object), profile_hint: profileHint };
           const serialized = timePhase('serialization_ms', () => {
-            const text = serializeSuccessEnvelope(
-              guide ? { ...(result as object), worker_guide: guide } : result,
-            );
+            const text = serializeSuccessEnvelope(data);
             return { text, structuredContent: JSON.parse(text) };
           });
           const { text, structuredContent } = serialized;
