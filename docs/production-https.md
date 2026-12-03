@@ -52,6 +52,24 @@ ALLOWED_ORIGIN_HOSTS=tickets.example.com
 
 The preflight reports field names and remedies without echoing `.env`, rendered Compose JSON, tokens, or provider errors. Avoid publishing `docker compose config` output: it contains expanded passwords. Offline preflight checks the URLs, assigned audience mapper, intended clients/scopes, backend bindings and persistent proxy volumes. `--live` also checks DNS through the current system resolver, port-80 redirects, normal hostname/chain/expiry-verified HTTPS, exact public resource/issuer discovery and app readiness. It refuses `NODE_TLS_REJECT_UNAUTHORIZED=0`. It does not probe every resolved address or prove external firewall routing; repeat live checks externally and test each advertised IPv4/IPv6 route.
 
+### Antigravity callback
+
+For a deployment that supports Google Antigravity, include `--antigravity` every time you prepare the realm import or check the deployment.
+
+```sh
+node --env-file=.env scripts/check-production.mjs --prepare-realm --antigravity
+```
+
+This registers `https://antigravity.google/oauth-callback` on the public `ai-ticketing-cli` client and assigns the built-in `offline_access` scope as **Optional**. Clients requesting it can refresh access after browser logout, subject to the realm's offline session limits.
+
+Keycloak skips startup import for an existing realm. In **Clients → ai-ticketing-cli → Settings → Valid redirect URIs**, add the exact callback and save. In that client's **Client scopes**, add `offline_access` with assignment type **Optional**. The MCP also needs the user's immutable Keycloak ID in the access token's `sub` claim. If the client or a default scope does not already supply it, add the **Subject (sub)** mapper to the client's dedicated scope and enable **Add to access token**. The generated import includes this mapper. Take a fresh private realm export. The following command checks both the generated import and the export.
+
+```sh
+node --env-file=.env scripts/check-production.mjs --antigravity --realm-file .local/current-realm.json
+```
+
+To disable the integration, remove the callback and optional scope assignment from the live client and regenerate the import without `--antigravity`. Revoke existing offline sessions for the client in Keycloak if previously issued refresh tokens must stop working. [Antigravity client setup](authentication.md#connect-google-antigravity)
+
 ## Smoke checks
 
 From an external client, run the live preflight with the same private environment, or use `curl -I http://TICKETING_DOMAIN/healthz`, `curl https://TICKETING_DOMAIN/readyz`, and retrieve `https://TICKETING_DOMAIN/.well-known/oauth-protected-resource/mcp`. Expect a redirect to the same HTTPS path, readiness 200, and exact public resource and authorization-server URLs. Check `https://LOGIN_DOMAIN/realms/ticketing/.well-known/openid-configuration` has the exact public issuer. Keep normal certificate verification enabled; do not use `curl -k`.

@@ -999,9 +999,14 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
 };
 export function toolOutputSchema(operation: Operation, reloadableGuide = false) {
   const data =
-    reloadableGuide && operation === 'project_list'
-      ? projectList.extend({ worker_guide: z.string() })
+    operation === 'project_list'
+      ? projectList.extend(
+          reloadableGuide ? { worker_guide: z.string() } : { profile_hint: z.string().optional() },
+        )
       : resultSchemas[operation];
+  return toolResultEnvelope(data);
+}
+export function toolResultEnvelope(data: z.ZodType) {
   return z.object({
     ok: z.boolean(),
     data: data.nullable(),

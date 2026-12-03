@@ -12,6 +12,31 @@ The HTTP resource is `${PUBLIC_URL}/mcp`. Tokens must match the configured issue
 
 The server exposes RFC 9728 resource metadata at `/.well-known/oauth-protected-resource/mcp` and advertises the authorization server in authentication challenges. It accepts signed JWT access tokens using RS256, PS256, or ES256 and caches signing keys through `jose`. Opaque access tokens require a custom authenticator; they are not silently accepted.
 
+### Connect Google Antigravity
+
+Use a personal ticketing account and a project role granted by the operator. The operator must first [enable the Antigravity callback](production-https.md#antigravity-callback). Merge the example into the client's `mcp_config.json` and replace `serverUrl` with the hosted MCP endpoint.
+
+```json
+{
+  "mcpServers": {
+    "ai-ticketing": {
+      "serverUrl": "https://tickets.example.com/mcp",
+      "oauth": { "clientId": "ai-ticketing-cli" }
+    }
+  }
+}
+```
+
+Select **Authenticate** for the server and sign in through the browser. Change a temporary password there. If Antigravity asks for an authorization code, enter it in its authentication panel. Once connected, call `project_list` and `project_get` to verify the expected project and role. [Google Antigravity MCP documentation](https://antigravity.google/docs/cli/mcp/)
+
+Keep `serverUrl` at `/mcp` for both planning and execution. Contributors can create tickets in their assigned projects through `profile_tool`. Supply `{"name":"planner"}` to list planning tools, then `{"name":"planner.tickets_create"}` to inspect the input schema. Call the same name with `args` to create the tickets. The same connection and OAuth token work for all three calls. [On-demand tools](mcp.md#capability-profiles)
+
+Antigravity CLI requests `ticketing:read ticketing:write offline_access`. The optional `offline_access` scope lets the client refresh after browser logout. The ticketing server checks project membership on each call.
+
+If Google displays **No authorization code found** and Keycloak reports `invalid_scope`, have the operator verify that the live `ai-ticketing-cli` client has `offline_access` assigned as **Optional**. Then start a fresh **Authenticate** attempt and enter the new code in that same prompt.
+
+If sign-in succeeds and MCP `initialize` returns **401 Unauthorized**, use Keycloak's client scope evaluation for that user. Verify that the access token's `iss` and `aud` match the configured issuer and MCP resource, and that `sub` matches the user's registered ticketing subject. If `sub` is missing, follow the [subject mapper instructions](production-https.md#antigravity-callback) and authenticate again to obtain a fresh token.
+
 ## Included Keycloak setup
 
 Start the `auth` Compose profile. Sign in to the administration console with `admin` and the generated `KEYCLOAK_ADMIN_PASSWORD` from your private `.env`, then select the `ticketing` realm.

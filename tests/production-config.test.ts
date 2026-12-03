@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { parseEnv, promisify } from 'node:util';
 // @ts-expect-error Operator script is plain Node ESM.
-import { checkProductionConfig } from '../scripts/check-production.mjs';
+import { checkProductionConfig, prepareProductionRealm } from '../scripts/check-production.mjs';
 
 it('checks exact production identities, assigned realm audience, private ports and persistent TLS without echoing values', async () => {
   const env = {
@@ -276,6 +276,65 @@ it('checks exact production identities, assigned realm audience, private ports a
     const importPath = join(directory, '.local/keycloak-realm.production.json');
     const exportPath = join(directory, 'private-export.json');
     await mkdir(dirname(importPath));
+    const callback = 'https://antigravity.google/oauth-callback';
+    const template = await readFile('deploy/keycloak-realm.json', 'utf8');
+    await mkdir(join(directory, 'deploy'));
+    await writeFile(join(directory, 'deploy/keycloak-realm.json'), template);
+    await prepareProductionRealm(importPath, env.OAUTH_AUDIENCE);
+    assert.deepEqual(JSON.parse(await readFile(importPath, 'utf8')), realm);
+    const expected = structuredClone(realm);
+    const expectedCli = expected.clients.find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli');
+    expectedCli.redirectUris.push(callback);
+    expectedCli.optionalClientScopes = ['offline_access'];
+    expectedCli.protocolMappers = [
+      {
+        name: 'ticketing-subject',
+        protocol: 'openid-connect',
+        protocolMapper: 'oidc-sub-mapper',
+        config: { 'access.token.claim': 'true' },
+      },
+    ];
+    const stale = structuredClone(realm);
+    stale.clients
+      .find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli')
+      .redirectUris.push('https://antigravity.google/*');
+    await writeFile(exportPath, JSON.stringify(stale));
+    await assert.rejects(
+      promisify(execFile)(
+        process.execPath,
+        [
+          resolve('scripts/check-production.mjs'),
+          '--antigravity',
+          '--prepare-realm',
+          '--realm-file',
+          exportPath,
+        ],
+        { cwd: directory, env: { ...process.env, ...env }, windowsHide: true },
+      ),
+      (error: any) => error.code === 1 && error.stderr.includes('add the exact Antigravity callback'),
+    );
+    assert.deepEqual(JSON.parse(await readFile(importPath, 'utf8')), expected);
+    assert.deepEqual(checkProductionConfig(env, compose, expected, { antigravity: true }), []);
+    const noSubject = structuredClone(expected);
+    noSubject.clients.find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli').protocolMappers =
+      [];
+    assert.ok(
+      checkProductionConfig(env, compose, noSubject, { antigravity: true }).some((message: string) =>
+        message.includes('Subject (sub)'),
+      ),
+    );
+    for (const assignment of ['missing', 'default', 'both']) {
+      const exported = structuredClone(expected);
+      const cli = exported.clients.find((c: { clientId: string }) => c.clientId === 'ai-ticketing-cli');
+      if (assignment !== 'both') delete cli.optionalClientScopes;
+      if (assignment !== 'missing') cli.defaultClientScopes.push('offline_access');
+      assert.ok(
+        checkProductionConfig(env, compose, exported, { antigravity: true }).some((error: string) =>
+          error.includes('assign offline_access as an optional client scope'),
+        ),
+      );
+    }
+    assert.deepEqual(JSON.parse(await readFile(exportPath, 'utf8')), stale);
     for (const { imported, exported, args } of [
       { imported: null, exported: realm, args: [] },
       { imported: realm, exported: null, args: ['--realm-file', exportPath] },

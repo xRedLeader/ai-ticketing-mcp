@@ -8,7 +8,17 @@ Success JSON uses stable recursive object-key ordering and preserves array order
 
 ## Capability profiles
 
-The default profile is `worker`. Select `stdio --profile worker|executor|planner|researcher|reviewer|full` or connect to `/mcp?profile=executor`. HTTP profiles are stateless; empty, unknown, or repeated `profile` parameters are rejected. OAuth tokens still target the unqueried `/mcp` resource.
+Use `/mcp` for general-purpose HTTP clients. It lists the worker tools and one additional tool, `profile_tool`. An agent can plan, execute, research, or review on the same connection. These calls show how to create a ticket.
+
+| Arguments                                                                                                                                                                                                                                       | Result                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| `{"name":"planner"}`                                                                                                                                                                                                                            | Names of the planning tools                            |
+| `{"name":"planner.tickets_create"}`                                                                                                                                                                                                             | Description and input schema for ticket creation       |
+| `{"name":"planner.tickets_create","args":{"project_id":"<project UUID>","idempotency_key":"<fresh key>","tickets":[{"title":"Add export","description":"Export the current tickets","criteria":["The export contains all visible tickets"]}]}}` | Creates tickets with the caller's existing permissions |
+
+Supplying `args` executes the named operation. Omitting it only describes the tool. Clients that require confirmation for mutations should apply their approval policy to the selected operation or treat `profile_tool` as write-capable. OAuth scopes, project roles, review independence, and idempotency apply to each operation.
+
+Clients that prefer a fixed catalog can select `/mcp?profile=planner` or another profile below. Stdio defaults to `worker` and supports `--profile`. Empty, unknown, or repeated HTTP profile parameters are rejected. The OAuth audience is the unqueried `/mcp` resource.
 
 Every profile includes `project_list`, `project_get`, `ticket_context`, `ticket_get`, `ticket_history`, and `checkpoint_get`. Delivery profiles also include `ticket_list`. Worker, planner, reviewer and full also include `search`, `knowledge_get`, and `changes_since`.
 
@@ -21,7 +31,9 @@ Every profile includes `project_list`, `project_get`, `ticket_context`, `ticket_
 | `reviewer` (14 tools)   | `ticket_review`, `ticket_note`, `ticket_github_refresh`, `artifact_read`                                                                                                                                                                                                                                                                                      | verification       |
 | `full` (52 tools)       | All tools below, including project administration, `work_next`, and `run_timeline`                                                                                                                                                                                                                                                                            | all four           |
 
-Profiles are not an access-control boundary. They select tool exposure; every operation retains its OAuth scope and project-role checks. Resources remain independently authorized and available in every profile. Guides and prompts follow the selected profile; the tool surface works without either.
+Initialization, `ticketing://guide`, and the first page of `project_list` explain how to reach more tools from the current connection. Reloadable worker sessions receive this guidance through their existing worker guide.
+
+Resources remain independently authorized and available in every profile. Guides and prompts follow the selected profile.
 
 Use the [execution companion](execution-companion.md) to configure registered scripts. The compact executor catalog preserves complete input schemas. Claim work and retrieve required omissions before `run_submit`, which atomically saves a checkpoint with the registered run. Persist the returned run ID across disconnects. The separately running trusted companion renews the admitted run's exact live claim while current requirements, permissions, assignment and blockers still allow execution. It never revives expired ownership. After completion, read the current ticket revision and submit criterion evidence; if ownership expired, reclaim explicitly before continuing.
 
