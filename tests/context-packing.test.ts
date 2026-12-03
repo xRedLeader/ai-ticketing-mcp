@@ -156,6 +156,7 @@ it('keeps failed, missing and stale review evidence visible when payloads are om
   const f = contextFixture();
   f.ticket.description = 'Current requirements.';
   f.ticket.status = 'in_review';
+  f.project.github_enabled = true;
   (f.ticket as any).github_pull_request = { repository: 'owner/repo', number: 7 };
   const submission = f.tables.submissions![0];
   submission.evidence[0].result = 'fail';

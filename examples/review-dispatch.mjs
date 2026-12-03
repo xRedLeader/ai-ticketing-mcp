@@ -693,15 +693,15 @@ async function readEvidence({ evidenceRoot, workspace }, submission) {
   let reads = 0;
   for (const reference of new Set(submission.evidence.flatMap((entry) => entry.references))) {
     const path = resolve(workspace, reference);
-    const eligible =
-      /\.(json|jsonl|md|txt|log|csv)$/i.test(reference) &&
-      !/^[a-z][a-z\d+.-]*:\/\//i.test(reference) &&
-      inside(evidenceRoot, path);
-    const receipt = !eligible
+    const localReceipt =
+      !/^[a-z][a-z\d+.-]*:\/\//i.test(reference) && (path === root || inside(evidenceRoot, path));
+    const receipt = !localReceipt
       ? { status: 'external' }
-      : reads === 8
-        ? { status: 'deferred' }
-        : await inspectReceipt(root, path, reference, submission.ticket_id, workspace);
+      : path === root || !/\.(json|jsonl|md|txt|log|csv)$/i.test(reference)
+        ? { status: 'unavailable' }
+        : reads === 8
+          ? { status: 'deferred' }
+          : await inspectReceipt(root, path, reference, submission.ticket_id, workspace);
     if (receipt.attachment?.text !== undefined) reads++;
     receipts.set(reference, receipt);
   }

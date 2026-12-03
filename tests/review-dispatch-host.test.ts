@@ -471,7 +471,7 @@ it('isolates unauthorized targets and preserves a blocked ticket issue beside a 
   const unauthorized = await s.submit(s.f);
   const allowed = await fixture(s.adapters);
   await s.enroll(allowed);
-  const manual = await s.submit(allowed, ['https://example.test/private-evidence']);
+  const manual = await s.submit(allowed, ['https://example.test/private-evidence', '.review-evidence']);
   const ready = await s.submit(allowed);
   const host = await s.host();
   assert.deepEqual(await host.runOnce(), { projects: 2, issues: 2 });
