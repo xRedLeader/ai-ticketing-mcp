@@ -39,6 +39,43 @@ export function registerIdeaContractTests(name: string, factory: () => Promise<C
     return { ...f, create, get };
   }
 
+  it(`${name} ideas: partial edits preserve disposition, check revision, and replay once`, async (t) => {
+    const f = await setup(t);
+    const idea = await f.create();
+    const change = {
+      idea_id: idea.id,
+      expected_revision: 1,
+      proposal: 'Revised proposal.',
+      idempotency_key: randomUUID(),
+    };
+    const edit = () => f.call(f.worker.id, 'idea_update', change);
+    await assert.rejects(f.call(f.outsider.id, 'idea_update', change), hasCode('FORBIDDEN'));
+    const updated = await edit();
+    assert.deepEqual(await edit(), updated);
+    const current = (await f.get(idea.id)).idea;
+    assert.deepEqual(current, {
+      ...idea,
+      proposal: change.proposal,
+      revision: 2,
+      updated_at: current.updated_at,
+    });
+    await assert.rejects(
+      f.call(f.worker.id, 'idea_update', { ...change, idempotency_key: randomUUID() }),
+      hasCode('VERSION_CONFLICT'),
+    );
+    await f.call(f.worker.id, 'idea_triage', {
+      idea_id: idea.id,
+      expected_revision: 2,
+      action: 'promote',
+      rationale: 'Deliver it.',
+      tickets: [delivery('Delivery')],
+    });
+    await assert.rejects(
+      f.call(f.worker.id, 'idea_update', { ...change, expected_revision: 3, idempotency_key: randomUUID() }),
+      hasCode('INVALID_STATE'),
+    );
+  });
+
   it(`${name} ideas: MCP intake, durable triage, role and scope authorization`, async (t) => {
     const f = await setup(t);
     await f.call(f.admin.id, 'member_set', { actor_id: f.outsider.id, role: 'reader' });

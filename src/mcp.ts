@@ -52,7 +52,7 @@ export function createMcpServer(
     planner:
       'Use project_list, project_get, and ticket_list to inspect authorized work. Search prior decisions, create bounded tickets with explicit criteria and dependencies, and update project knowledge.',
     reviewer:
-      'Use project_list, project_get, and ticket_list to find work awaiting review. Read fresh ticket_context and recover every required_before:review omission before ticket_review. Judge the submitted evidence against each acceptance criterion. Deep code review is separate. Read cited native artifacts with artifact_read. GitHub verification is optional unless a criterion requires it.',
+      'Read ticket_context and recover required_before:review omissions before ticket_review. Judge submitted evidence against the acceptance criteria. Deep code review is separate. Read cited native artifacts with artifact_read. Use ticket_github_refresh only when github_enabled is true.',
     full: 'Use project_list and project_get to discover authorized work. Plan with tickets_create, execute with work_claim and its returned context, and review independently with ticket_review. Use work_next when explicit candidate selection is needed. Persist claim tokens, heartbeat at least every three minutes, checkpoint progress, and submit evidence for every criterion.',
   };
   const safety =

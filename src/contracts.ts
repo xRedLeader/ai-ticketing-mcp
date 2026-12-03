@@ -34,6 +34,7 @@ export interface Project {
   name: string;
   instructions: string;
   policy: Policy;
+  github_enabled?: boolean;
   reviewer_actor_id?: string;
   scheduling_policy?: SchedulingPolicy;
   execution_hints?: ExecutionHints | null;

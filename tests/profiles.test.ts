@@ -57,6 +57,7 @@ const expected = {
   planner: [
     ...shared,
     'idea_create',
+    'idea_update',
     'idea_list',
     'idea_get',
     'idea_triage',

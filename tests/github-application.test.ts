@@ -46,6 +46,10 @@ async function withFixture(
   try {
     await adapters.storage.migrate();
     const f = await fixture(adapters);
+    await f.call(f.admin.id, 'project_update', {
+      expected_revision: f.project.revision,
+      github_enabled: true,
+    });
     const provider = {
       calls: 0,
       async inspect() {
@@ -68,6 +72,40 @@ async function withFixture(
     await rm(target, { recursive: true, force: true });
   }
 }
+
+it('requires an explicit project opt-in and rechecks it after remote inspection', async () =>
+  withFixture(async (f, provider, app) => {
+    const ticket = await f.ticket();
+    const input = {
+      project_id: f.project.id,
+      ticket_id: ticket.id,
+      pull_request_number: 1,
+      idempotency_key: randomUUID(),
+    };
+    const off = async () => {
+      const project = await f.storage.get('projects', f.project.id);
+      await f.call(f.admin.id, 'project_update', {
+        expected_revision: project!.revision,
+        github_enabled: false,
+      });
+    };
+    provider.inspect = async () => {
+      provider.calls++;
+      await off();
+      return good();
+    };
+    await assert.rejects(
+      app.execute(f.worker.id, 'ticket_github_refresh', input),
+      hasCode('GITHUB_DISABLED'),
+    );
+    await assert.rejects(
+      app.execute(f.worker.id, 'ticket_github_refresh', input),
+      hasCode('GITHUB_DISABLED'),
+    );
+    assert.equal(provider.calls, 1);
+    assert.equal((await f.read(ticket.id)).github_enabled, false);
+    assert.equal((await f.storage.find('github_evidence', { where: { ticket_id: ticket.id } })).length, 0);
+  }));
 
 it('authorizes linking, preserves offline idempotent receipts, and retains independent review', async () =>
   withFixture(async (f, provider, app) => {

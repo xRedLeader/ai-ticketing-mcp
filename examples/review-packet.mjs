@@ -14,6 +14,12 @@ export function buildReviewInput({ detail, submission, attachments }, mode = 'fu
     description,
     criteria: detail.criteria,
     blockers: detail.blockers,
+    ...(detail.github_enabled === true
+      ? {
+          github_enabled: true,
+          ...(detail.github_evidence ? { github_evidence: detail.github_evidence } : {}),
+        }
+      : {}),
     summary: submission.summary,
     evidence: submission.evidence,
     attachments,

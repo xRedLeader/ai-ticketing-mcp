@@ -68,6 +68,15 @@ function decode(input: string): string {
   return JSON.stringify(envelope.packet);
 }
 
+it('includes trusted GitHub observations only for opted-in projects', () => {
+  const input = fixture([]);
+  const github_evidence = { repository: 'example/public', status: 'passed', stale: false };
+  const packet = (github_enabled: boolean) =>
+    JSON.parse(buildReviewInput({ ...input, detail: { ...input.detail, github_enabled, github_evidence } }));
+  assert.equal(packet(false).github_evidence, undefined);
+  assert.deepEqual(packet(true).github_evidence, github_evidence);
+});
+
 it('keeps the absent and explicit full formats identical to the original production serialization', () => {
   const input = fixture([attachment('{ "number":900719925474099312345678, "key":1, "key":2 }\n')]);
   const { detail, submission, attachments } = input;

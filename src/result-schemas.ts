@@ -47,6 +47,7 @@ export const githubEvidenceSchema = z.object({
   stale: z.boolean(),
 });
 const project = z.object({
+  github_enabled: z.boolean().default(false),
   id,
   key: z.string(),
   name: z.string(),
@@ -293,6 +294,7 @@ const reviewDispatch = z.discriminatedUnion('mode', [
     .strict(),
 ]);
 const projectReceipt = projectSummary.extend({
+  github_enabled: z.boolean().optional(),
   reviewer_actor_id: id.optional(),
   review_dispatch: reviewDispatch.optional(),
 });
@@ -410,6 +412,7 @@ const context = z.discriminatedUnion('not_modified', [
     effective_execution_hints: executionHints.optional(),
     github_evidence: githubEvidenceSchema.optional(),
     approval_policy: z.enum(['self', 'independent', 'human']),
+    github_enabled: z.boolean().optional(),
     blockers: z.array(blocker),
     completion_blockers: z.array(blocker),
     review_blockers: z.array(blocker).optional(),
@@ -583,6 +586,7 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
     recommendation: z.enum(['promote', 'park', 'decline']),
   }),
   idea_create: ideaReceipt,
+  idea_update: ideaReceipt,
   idea_list: z.object({ ideas: z.array(ideaSummary) }),
   idea_get: z.object({ idea, tickets: z.array(ideaTicket) }),
   idea_triage: z.object({ idea: ideaReceipt, tickets: z.array(ideaTicket) }),
@@ -890,6 +894,7 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
   ticket_update: ticketReceipt,
   ticket_transition: ticketReceipt,
   ticket_get: z.object({
+    github_enabled: z.boolean().default(false),
     review_progress: reviewProgressSchema.optional(),
     milestone_id: id.nullable().optional(),
     ticket,

@@ -224,6 +224,7 @@ const columns: Record<Table, string[]> = {
   ],
   actors: ['id', 'issuer', 'subject', 'name', 'kind', 'system_admin'],
   projects: [
+    'github_enabled',
     'id',
     'key',
     'name',
@@ -385,7 +386,14 @@ const json = new Set([
   'data',
   'result',
 ]);
-const booleans = new Set(['system_admin', 'blocking', 'archived', 'paused', 'deadline_fired']);
+const booleans = new Set([
+  'system_admin',
+  'blocking',
+  'archived',
+  'paused',
+  'deadline_fired',
+  'github_enabled',
+]);
 function encode(key: string, value: unknown): SQLInputValue {
   if (value === undefined) return null;
   if (json.has(key))
@@ -802,7 +810,7 @@ function repository(db: DatabaseSync): Transaction {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
       const record = value as unknown as Record<string, unknown>;
       const keys = columns[table].filter(
-        (key) => (key !== 'work_kind' && key !== 'spike_ids') || record[key] !== undefined,
+        (key) => !['work_kind', 'spike_ids', 'github_enabled'].includes(key) || record[key] !== undefined,
       );
       ensure(
         typeof record.id === 'string' && record.id.length > 0,
