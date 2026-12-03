@@ -900,6 +900,7 @@ async function assessCommands(runtime: any, database: string, manifest: any, dir
         instructions:
           'Assess coordination protocol behavior only. Evidence is synthetic and does not establish implementation completion.',
         policy: 'independent',
+        ...(runtimeSchemas.project_create.shape.github_enabled ? { github_enabled: true } : {}),
         ...(runtimeSchemas.project_create.shape.reviewer_actor_id
           ? { reviewer_actor_id: manifest.actor_ids.reviewer }
           : {}),
