@@ -14,6 +14,7 @@ import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createMcpServer } from '../src/mcp.js';
 import { fixture } from '../src/testing/contracts.js';
 import { createReviewFixture } from './fixtures/review-fixture.mjs';
+import { normalizer } from './fixtures/reference-metadata.js';
 import {
   inspectReviewPacket,
   mockReviewDecision,
@@ -201,6 +202,11 @@ async function runArm(directory, base, identities, scenario, arm, model, noGithu
         });
       }
       const current = await worker.call('ticket_get', project);
+      if (noGithub)
+        assert.deepEqual(
+          current.criteria.map((item) => item.text),
+          initial.review.detail.criteria.map((item) => item.description),
+        );
       const evidence = current.criteria.map((criterion, index) => ({
         criterion_id: criterion.id,
         result: 'pass',
@@ -242,6 +248,8 @@ async function runArm(directory, base, identities, scenario, arm, model, noGithu
             assert.equal(request.store, false);
             assert.equal(request.model, model);
             assert.doesNotMatch(body, /offline-lifecycle-mock-only/);
+            if (noGithub)
+              assert.deepEqual(JSON.parse(reconstructReviewInput(request.input)).criteria, current.criteria);
             const assessment = inspectReviewPacket(request.input, { noGithub, inlineObservation });
             assert.deepEqual(
               assessment,
@@ -438,6 +446,8 @@ export async function captureReviewLifecyclePair(scenario, { model = 'gpt-5-mini
 function summarize(arm) {
   const groups = {};
   const roles = {};
+  const normalize = normalizer(['review_id']);
+  let matchedTokens = 0;
   let githubToolCalls = 0;
   for (const event of arm.events) {
     const key = `${event.boundary}/${event.operation}/${event.direction}`;
@@ -447,6 +457,12 @@ function summarize(arm) {
     groups[key].bytes += Buffer.byteLength(event.body);
     groups[key].reference_tokens += referenceTokens;
     if (arm.github_provider_calls !== undefined) {
+      if (event.boundary === 'mcp') {
+        const message = JSON.parse(event.body);
+        if (Object.hasOwn(message, 'result')) message.result = normalize(message.result);
+        else if (message.params) message.params = normalize(message.params);
+        matchedTokens += tokens(JSON.stringify(message));
+      } else matchedTokens += referenceTokens;
       const role = event.role ?? 'mock_reviewer';
       roles[role] ??= { round_trips: 0, request_reference_tokens: 0, response_reference_tokens: 0 };
       roles[role][`${event.direction}_reference_tokens`] += referenceTokens;
@@ -505,7 +521,12 @@ function summarize(arm) {
     repair_generation_provider_tokens: null,
     groups,
     ...(arm.github_provider_calls !== undefined
-      ? { github_tool_calls: githubToolCalls, github_provider_calls: arm.github_provider_calls, roles }
+      ? {
+          github_tool_calls: githubToolCalls,
+          github_provider_calls: arm.github_provider_calls,
+          matched_reference_tokens: matchedTokens,
+          roles,
+        }
       : {}),
     stages: arm.stages.map(({ requests, submission_id: _submissionId, ...entry }) => ({
       ...entry,
@@ -555,7 +576,10 @@ export async function runReviewLifecycleBenchmark(options = {}) {
     ...(options.noGithub
       ? {
           github_enabled: false,
-          no_workflow_token_regression: workflows.every((workflow) => workflow.saved_reference_tokens >= 0),
+          no_workflow_token_regression: workflows.every(
+            ({ baseline, candidate }) =>
+              candidate.matched_reference_tokens <= baseline.matched_reference_tokens,
+          ),
         }
       : {}),
     model: options.model ?? 'gpt-5-mini',

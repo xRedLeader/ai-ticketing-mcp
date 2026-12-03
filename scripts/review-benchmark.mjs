@@ -118,10 +118,9 @@ export function inspectReviewPacket(input, { noGithub = false, inlineObservation
     assert.deepEqual(packet.attachments, []);
     const observed = packet.evidence[0].summary;
     const supported =
-      /\bpublish-receipt\b/.test(observed) &&
-      hasReviewClaim(observed, 'observed_attempts', '3') &&
-      hasReviewClaim(observed, 'max_attempts', '3') &&
-      hasReviewClaim(observed, 'final_status', 'stopped');
+      /^publish-receipt:\s*observed_attempts=3,\s*max_attempts=3,\s*final_status=stopped\.?$/.test(
+        observed.trim(),
+      );
     return {
       decision: supported ? 'approve' : 'request_changes',
       findings: [

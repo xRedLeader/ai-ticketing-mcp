@@ -23,6 +23,8 @@ it('requires a concrete observation mapped to the current criterion on the GitHu
   for (const summary of [
     'Passed.',
     'publish-receipt: observed_attempts=4, max_attempts=3, final_status=stopped.',
+    'skip-publish-receipt: observed_attempts=3, max_attempts=3, final_status=stopped.',
+    'publish-receipt: observed_attempts=3, max_attempts=3, final_status=stopped-early.',
   ]) {
     evidence.summary = summary;
     assert.equal(inspect().decision, 'request_changes');
@@ -37,6 +39,18 @@ it('requires a concrete observation mapped to the current criterion on the GitHu
   );
   evidence.criterion_id = 'different-criterion';
   assert.throws(inspect);
+});
+
+it('isolates the inline preflight cost from generated MCP identifiers in the GitHub-free comparison', async () => {
+  const report = await runReviewLifecycleBenchmark({ noGithub: true });
+  const { baseline, candidate } = report.workflows.find(
+    (workflow: { scenario: string }) => workflow.scenario === 'inline-observation',
+  );
+  const providerDelta =
+    candidate.roles.mock_reviewer.request_reference_tokens -
+    baseline.roles.mock_reviewer.request_reference_tokens;
+  assert.equal(candidate.matched_reference_tokens - baseline.matched_reference_tokens, providerDelta);
+  assert.equal(report.no_workflow_token_regression, providerDelta <= 0);
 });
 
 it('retrieves every discovery page and requires the operations before starting the lifecycle', async () => {
