@@ -366,12 +366,12 @@ for (const launcher of ['standalone', 'shared'] as const) {
         ticket_id: blocked.id,
         claim_token: claim.claim.token,
         expected_revision: detail.ticket.revision,
-        summary: 'External evidence needs manual review.',
+        summary: 'The cited local receipt could not be read.',
         evidence: detail.criteria.map((criterion: { id: string }) => ({
           criterion_id: criterion.id,
           result: 'pass',
           summary: 'Awaiting local receipt.',
-          references: ['https://example.test/evidence'],
+          references: ['https://example.test/evidence', '.review-evidence/unavailable/receipt.txt'],
         })),
       });
       s.f.clock.now = originalTime;

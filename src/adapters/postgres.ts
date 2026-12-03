@@ -250,6 +250,7 @@ const columns: Record<Table, string[]> = {
   ],
   actors: ['id', 'issuer', 'subject', 'name', 'kind', 'system_admin'],
   projects: [
+    'github_enabled',
     'id',
     'key',
     'name',
@@ -806,7 +807,7 @@ function repository(db: Executor): Transaction {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
       const record = value as unknown as Record<string, unknown>;
       const keys = columns[table]!.filter(
-        (key) => (key !== 'work_kind' && key !== 'spike_ids') || record[key] !== undefined,
+        (key) => !['work_kind', 'spike_ids', 'github_enabled'].includes(key) || record[key] !== undefined,
       );
       const values = keys.map((key) => (jsonColumns.has(key) ? JSON.stringify(record[key]) : record[key]));
       const names = keys.map((key) => field(table, key));

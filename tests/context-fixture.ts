@@ -14,6 +14,7 @@ export function contextFixture() {
   const project = {
     id: randomUUID(),
     key: 'PACK',
+    github_enabled: false,
     name: 'Packing',
     instructions: 'Preserve all current requirements.',
     policy: 'independent',

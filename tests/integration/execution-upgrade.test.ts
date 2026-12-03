@@ -83,6 +83,7 @@ it('adds PostgreSQL execution storage without changing existing checkpoints, cla
     };
     await storage.migrate();
     await storage.migrate();
+    assert.equal((await storage.get('projects', f.project.id))?.github_enabled, false);
     assert.deepEqual(
       (await storage.pool.query('SELECT execution FROM claims WHERE id=$1', [ticket.id])).rows,
       [{ execution: null }],

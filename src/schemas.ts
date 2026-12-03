@@ -75,6 +75,12 @@ const deliveryTicket = z
   .object({ ...ticketFields, status: z.enum(['backlog', 'ready']).default('backlog') })
   .strict();
 const ideaStatus = z.enum(['submitted', 'parked', 'declined', 'promoted']);
+const ideaFields = z.object({
+  title: text.max(300),
+  problem: text.max(16000),
+  proposal: text.max(16000),
+  why: text.max(16000),
+});
 const evidence = z
   .object({
     criterion_id: id,
@@ -127,14 +133,21 @@ export const schemas = {
     .object({
       ...project,
       ...mutation,
-      title: text.max(300),
-      problem: text.max(16000),
-      proposal: text.max(16000),
-      why: text.max(16000),
+      ...ideaFields.shape,
     })
     .strict(),
   idea_list: z.object({ ...project, ...page, status: ideaStatus.optional() }).strict(),
   idea_get: z.object({ ...project, idea_id: id }).strict(),
+  idea_update: z
+    .strictObject({ ...project, ...mutation, ...revision, idea_id: id, ...ideaFields.partial().shape })
+    .refine(
+      (data) =>
+        data.title !== undefined ||
+        data.problem !== undefined ||
+        data.proposal !== undefined ||
+        data.why !== undefined,
+      'Provide at least one idea field.',
+    ),
   idea_triage: z.discriminatedUnion('action', [
     z
       .object({
@@ -249,6 +262,7 @@ export const schemas = {
       key: z.string().regex(/^[A-Z][A-Z0-9]{1,11}$/),
       name: text.max(200),
       instructions: z.string().max(16000).default(''),
+      github_enabled: z.boolean().optional(),
       policy: z.enum(['self', 'independent', 'human']).default('independent'),
       reviewer_actor_id: id
         .optional()
@@ -273,6 +287,7 @@ export const schemas = {
       ...revision,
       name: text.max(200).optional(),
       instructions: z.string().max(16000).optional(),
+      github_enabled: z.boolean().optional(),
       policy: z.enum(['self', 'independent', 'human']).optional(),
       reviewer_actor_id: id
         .optional()
@@ -615,6 +630,8 @@ export const descriptions: Record<Operation, string> = {
     'Claim or resume research separately from delivery work. Reclaims never reset the first-claim deadline.',
   spike_complete:
     'Record findings, evidence and a promote/park/decline recommendation with the current research claim. Results remain allowed after budget exhaustion; idea triage stays separate.',
+  idea_update:
+    'Edit title, problem, proposal or why at the expected idea revision. Promoted ideas retain their delivery provenance.',
   idea_create:
     'Capture a project proposal with its problem, possible improvement and value. Ideas are never claimable.',
   idea_list: 'List project ideas, including parked, declined and promoted dispositions.',
@@ -672,7 +689,8 @@ export const descriptions: Record<Operation, string> = {
   ticket_note: 'Append comments, questions or answers; blocking unanswered questions prevent work.',
   ticket_evidence_upload:
     'Upload a UTF-8 receipt (16 KiB max) for a ticket. Cite the returned reference in ticket_submit.',
-  ticket_submit: 'Submit passing criterion evidence with a live claim and current revision.',
+  ticket_submit:
+    'Submit each criterion’s observed result and references with a live claim and current revision.',
   ticket_review: 'Approve or request changes to the current submission.',
   ticket_context: 'Read requirements and bounded, untrusted context.',
   search: 'Search current records by text and meaning.',

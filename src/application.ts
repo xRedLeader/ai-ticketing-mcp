@@ -120,6 +120,7 @@ const artifactPinWriters = new Set<Operation>([
   'project_update',
   'tickets_create',
   'idea_create',
+  'idea_update',
   'idea_triage',
   'spike_schedule',
   'spike_claim',
@@ -630,12 +631,17 @@ export class Application {
     const roles: Role[] = ['contributor', 'verifier', 'admin'];
     const prepared = await this.storage.readSnapshot(async (reader) => {
       const actor = await this.actor(actorId, reader);
-      await this.access(reader, actor, input.project_id, roles);
+      const project = await this.access(reader, actor, input.project_id, roles);
       const receipt = await reader.get(
         'receipts',
         digest([actorId, input.project_id, 'ticket_github_refresh', input.idempotency_key]),
       );
       if (receipt) return { receipt: true as const };
+      ensure(
+        project.github_enabled,
+        'GITHUB_DISABLED',
+        'GitHub integration is off for this project. Use submitted evidence.',
+      );
       ensure(
         this.github,
         'GITHUB_NOT_CONFIGURED',
@@ -670,6 +676,11 @@ export class Application {
     const status = this.githubStatus(observation);
     const observedAt = this.timestamp();
     return this.scoped(actorId, 'ticket_github_refresh', input, roles, async (tx, project, actor) => {
+      ensure(
+        project.github_enabled,
+        'GITHUB_DISABLED',
+        'GitHub integration is off for this project. Use submitted evidence.',
+      );
       const ticket = await this.ticket(tx, project.id, input.ticket_id);
       const latest = await this.githubEvidence(tx, ticket);
       ensure(
@@ -3830,6 +3841,23 @@ export class Application {
           await this.event(tx, project, actor, 'idea.created', idea.id);
           return idea;
         }
+        case 'idea_update': {
+          const data = input as Input<'idea_update'>;
+          const idea = await this.idea(tx, project.id, data.idea_id);
+          this.version(idea, data.expected_revision);
+          ensure(
+            idea.status !== 'promoted',
+            'INVALID_STATE',
+            'A promoted idea already has delivery tickets.',
+          );
+          for (const field of ['title', 'problem', 'proposal', 'why'] as const)
+            if (data[field] !== undefined) idea[field] = data[field];
+          idea.revision++;
+          idea.updated_at = this.timestamp();
+          await tx.put('ideas', idea);
+          await this.event(tx, project, actor, 'idea.updated', idea.id, { revision: idea.revision });
+          return idea;
+        }
         case 'idea_triage': {
           const data = input as Input<'idea_triage'>;
           const idea = await this.idea(tx, project.id, data.idea_id);
@@ -3928,6 +3956,7 @@ export class Application {
             name: data.name,
             instructions: data.instructions,
             policy: data.policy,
+            ...(data.github_enabled !== undefined ? { github_enabled: data.github_enabled } : {}),
             ...(reviewerId ? { reviewer_actor_id: reviewerId } : {}),
             ...(data.scheduling_policy ? { scheduling_policy: data.scheduling_policy } : {}),
             ...(data.execution_hints ? { execution_hints: data.execution_hints } : {}),
@@ -3997,7 +4026,7 @@ export class Application {
                 ? project.scheduling_policy
                 : (input.scheduling_policy ?? undefined),
           });
-          for (const key of ['name', 'instructions', 'policy'] as const)
+          for (const key of ['name', 'instructions', 'policy', 'github_enabled'] as const)
             if (input[key] !== undefined) (project as any)[key] = input[key];
           if (input.execution_hints !== undefined) {
             if (input.execution_hints) project.execution_hints = input.execution_hints;
@@ -5056,12 +5085,13 @@ export class Application {
       reader.find('links', { where: { project_id: projectId, target_id: ticket.id }, limit: 10001 }),
       reader.get('claims', ticket.id),
       this.blockers(reader, ticket),
-      this.githubEvidence(reader, ticket),
+      project.github_enabled ? this.githubEvidence(reader, ticket) : undefined,
       this.pendingReviewProgress(reader, project, ticket, at),
     ]);
     const executionHints = this.executionHints(project, ticket);
     return {
       ticket,
+      github_enabled: project.github_enabled ?? false,
       ...(executionHints ? { effective_execution_hints: executionHints } : {}),
       ...(githubEvidence ? { github_evidence: githubEvidence } : {}),
       ...(reviewProgress ? { review_progress: reviewProgress } : {}),
@@ -6482,6 +6512,7 @@ export class Application {
         }
       }
       if (
+        project.github_enabled &&
         ticket.github_pull_request &&
         (!detail.github_evidence ||
           detail.github_evidence.stale ||
@@ -6506,6 +6537,7 @@ export class Application {
       criteria: detail.criteria,
       project_instructions: { text: project.instructions, authority: 'project_administrator' },
       approval_policy: project.policy,
+      github_enabled: project.github_enabled ?? false,
       blockers: detail.blockers,
       completion_blockers: completionBlockers,
       dependencies: dependencyDetails,

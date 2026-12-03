@@ -52,7 +52,7 @@ export function createMcpServer(
     planner:
       'Use project_list, project_get, and ticket_list to inspect authorized work. Search prior decisions, create bounded tickets with explicit criteria and dependencies, and update project knowledge.',
     reviewer:
-      'Use project_list, project_get, and ticket_list to find work awaiting review. Read fresh ticket_context and recover every required_before:review omission from your own responses before ticket_review. Independently check all current criterion evidence; worker success is not acceptance. artifact_read permits exact references in the current submission. Other references need independent inspection. For linked PRs, ticket_github_refresh observes the current head and required checks; compare exact SHAs and observed_at.',
+      'Read ticket_context and recover required_before:review omissions before ticket_review. Judge submitted evidence against the acceptance criteria. Deep code review is separate. Read cited native artifacts with artifact_read. Use ticket_github_refresh only when github_enabled is true.',
     full: 'Use project_list and project_get to discover authorized work. Plan with tickets_create, execute with work_claim and its returned context, and review independently with ticket_review. Use work_next when explicit candidate selection is needed. Persist claim tokens, heartbeat at least every three minutes, checkpoint progress, and submit evidence for every criterion.',
   };
   const safety =
@@ -292,7 +292,7 @@ export function createMcpServer(
     handoff:
       'Persist a checkpoint describing completed work, remaining work, decisions, references, and unresolved questions. Release the claim when handing off intentionally.',
     verification:
-      'Read current requirements and latest submission. Independently check each evidence reference. Approve only when every criterion is satisfied; otherwise request concrete changes.',
+      'Read current criteria and the latest submission. Assess the reported observations and results against each criterion. Approve when all are supported. For each gap, name the criterion and the smallest evidence needed. Leave broader implementation review to code review.',
   };
   const profilePrompts: Record<McpProfile, (keyof typeof prompts)[]> = {
     researcher: ['execution', 'handoff'],

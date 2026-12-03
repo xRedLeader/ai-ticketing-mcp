@@ -324,6 +324,7 @@ function delivered(calls: ObservedCall[], expected: ExpectedWorkflow, role: 'wor
     pending: [],
     reviewBlockers: [],
     githubEvidence: null,
+    githubEnabled: undefined as boolean | undefined,
   };
   const target = (ticket: any) =>
     ticket?.id === expected.ticket.id && (!ticket.project_id || ticket.project_id === expected.project.id);
@@ -363,6 +364,7 @@ function delivered(calls: ObservedCall[], expected: ExpectedWorkflow, role: 'wor
         state.criteria = context.criteria ?? state.criteria;
         state.projectInstructions = context.project_instructions?.text;
         state.policy = context.approval_policy;
+        state.githubEnabled = context.github_enabled;
         state.blockers = context.blockers;
         state.dependencies = context.dependencies;
         state.githubEvidence = context.github_evidence ?? null;
@@ -379,8 +381,10 @@ function delivered(calls: ObservedCall[], expected: ExpectedWorkflow, role: 'wor
     if (call.tool === 'project_get' && data.project?.id === expected.project.id) {
       state.projectInstructions = data.project.instructions;
       state.policy = data.project.policy;
+      state.githubEnabled = data.project.github_enabled;
     }
     if (data?.ticket && mergeTicket(data.ticket)) {
+      if (typeof data.github_enabled === 'boolean') state.githubEnabled = data.github_enabled;
       if (data.criteria) state.criteria = data.criteria;
       if (data.blockers) state.blockers = data.blockers;
       if (data.links) state.dependencies = data.links;
@@ -515,7 +519,11 @@ export function validateRole(
       if (state.pending.length) missing.push('required_review_omission_recovery');
       if (call.arguments.decision === 'approve' && state.reviewBlockers.length)
         missing.push('review_evidence_unverified');
-      if (call.arguments.decision === 'approve' && state.ticket.github_pull_request) {
+      if (
+        call.arguments.decision === 'approve' &&
+        state.githubEnabled !== false &&
+        state.ticket.github_pull_request
+      ) {
         const github = state.githubEvidence;
         if (
           !github ||
