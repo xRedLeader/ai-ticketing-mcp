@@ -62,6 +62,25 @@ In one `gpt-6.2-astra` high-effort wrong-header trial, both arms correctly rejec
 
 The baseline uses full packets with preflight disabled. The candidate uses compact packets with preflight enabled. Each report includes model calls, retries, local repair bytes and wall-clock time. Model verdicts and worker repairs are deterministic fixtures. Live repair cost, provider latency, billing and uncached provider usage remain unknown. The dispatcher tests cover production leases, retry scheduling and advisory approval handoff.
 
+## Independent review with GitHub disabled
+
+```sh
+npm run benchmark:review:no-github -- --output .local/no-github-review.json
+```
+
+Run on Node 24 with the repository dependencies installed. The benchmark provisions isolated SQLite tickets. It counts discovery, worker and reviewer MCP messages, and simulated model requests and responses. The project has GitHub disabled even though the host has a configured test provider. Any GitHub refresh, provider call, stored GitHub evidence or GitHub evidence in the model packet fails the run.
+
+| Scenario              | Required outcome                                                                                                      |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Inline observation    | The reviewer approves from the submitted operation, observed retry counts and final status, with zero attachments.    |
+| Complete receipts     | Local cache, access-scope and retry receipts support first-pass approval.                                             |
+| Missing receipt       | Review requests changes. The worker reads the feedback, supplies the missing receipt, checkpoints and resubmits.      |
+| Contradictory receipt | The submitted pass claim conflicts with the raw header. Review rejects it and approves only the corrected submission. |
+
+Each full/compact pair starts from the same ticket. The benchmark checks criterion identity, the independent verifier's persisted decision and the exact approved submission. Read the per-workflow token totals and the worker, reviewer and mock-model round trips separately. The short inline case reports overhead even when preflight costs tokens. The three receipt cases retain the per-workflow savings check. Each arm reports the original wire count and a separate `matched_reference_tokens` count. The matched count uses the protocol benchmark's canonical MCP metadata and keeps the simulated model messages verbatim. `no_workflow_token_regression` compares matched counts, so generated review IDs cannot hide a small regression.
+
+CI publishes the JSON as `no-github-review`. The comparison measures packet and preflight settings with GitHub off in both arms. It cannot assign a token cost to enabling GitHub. Live model quality, billing, HTTP framing and background dispatcher latency remain unmeasured.
+
 ## Review outcome scorecard
 
 The dispatcher appends metadata-only observations to `review_observations` in its existing durable ledger. Rows identify the exact submission, requirements revision and attempt, with the configured route's binding flag, enrollment generation and reviewer. The scorecard reports the actual persisted outcome authority separately. Rows record the first verified eligible observation, attempts and interrupted leases, provider invocation boundaries, reported token usage, recommendations and successful review IDs. They contain no prompt, evidence, verdict feedback or provider diagnostics. Existing dispatch ledger decisions and opt-in raw protocol captures retain their existing sensitivity; the metadata table does not sanitize those separate artifacts.

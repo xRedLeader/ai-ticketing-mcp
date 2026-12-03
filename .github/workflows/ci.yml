@@ -39,6 +39,13 @@ jobs:
       - run: npm run benchmark:protocol
       - run: npm run benchmark:review
       - run: npm run benchmark:review:lifecycle
+      - name: Benchmark independent review with GitHub disabled
+        run: npm run benchmark:review:no-github -- --output .local/no-github-review.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: no-github-review
+          path: .local/no-github-review.json
+          if-no-files-found: error
       - run: npm run benchmark:claims
       - uses: actions/upload-artifact@v4
         with:

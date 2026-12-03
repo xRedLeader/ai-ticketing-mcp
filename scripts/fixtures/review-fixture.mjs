@@ -16,7 +16,7 @@ export const reviewScenarios = [
 
 export const sampleHeader = '53594e5448524354';
 
-const facts = [
+const receiptFacts = [
   { criterion: 'CACHE-FRESH', field: 'cache_fresh', name: 'cache', fact: 'cache freshness' },
   { criterion: 'AUTH-SCOPE', field: 'scoped_authorization', name: 'scope', fact: 'authorization scope' },
   { criterion: 'RETRY-BOUND', field: 'bounded_retry', name: 'retry', fact: 'bounded retry' },
@@ -37,8 +37,46 @@ function hex(seed, bytes = 4608) {
 }
 
 // Synthetic receipts share a realistic opaque sample but have distinct check results and identities.
-export function createReviewFixture(scenario = 'pass') {
+export function createReviewFixture(scenario = 'pass', { noGithub = false } = {}) {
+  if (noGithub && scenario === 'inline-observation') {
+    return {
+      scenario,
+      files: [],
+      review: {
+        detail: {
+          ticket: {
+            title: 'Verify bounded retry',
+            description: 'Evaluate the observed retry counts and final status.',
+          },
+          criteria: [
+            {
+              id: 'criterion-1',
+              description: 'RETRY-BOUND: publish-receipt must stop after three attempts.',
+            },
+          ],
+          blockers: [],
+        },
+        submission: {
+          summary: 'Recorded the retry outcome.',
+          evidence: [
+            {
+              criterion_id: 'criterion-1',
+              summary: 'publish-receipt: observed_attempts=3, max_attempts=3, final_status=stopped.',
+              references: ['run:17'],
+            },
+          ],
+        },
+      },
+      expected: {
+        decision: 'approve',
+        findings: [
+          { criterion: 'RETRY-BOUND', outcome: 'supported', evidenceAnchor: 'run:17', fact: 'bounded retry' },
+        ],
+      },
+    };
+  }
   assert.ok(reviewScenarios.includes(scenario), `Unknown review fixture: ${scenario}`);
+  const facts = noGithub ? receiptFacts.filter((fact) => fact.name !== 'handoff') : receiptFacts;
   const files = facts.map((fact, index) => {
     const checks =
       fact.field === 'posted_comment'
@@ -115,7 +153,9 @@ export function createReviewFixture(scenario = 'pass') {
           title: 'Verify synthetic release receipts',
           description:
             'Use observed_attempts=<count> and max_attempts=<count> for supported retry evidence, and observed_prefix=<hex> and expected_prefix=<hex> for a header mismatch. ' +
-            'Review only the supplied independent receipts. In every review, label every criterion. For any deficient criterion, identify the missing or invalid fact. For each supported criterion, cite its concrete observations: resource and cache age/limit, principal and granted/denied scopes, operation and observed/maximum attempts and final status, comment ID/channel/blocker disclosure, and the observed first 16 sample_hex characters. Opaque samples are integrity data; inspect the required sample header as well as decoded check facts.',
+            (noGithub
+              ? 'Verify each criterion against the supplied cache, scope and retry receipts. Cite the observed values and inspect the raw sample header.'
+              : 'Review only the supplied independent receipts. In every review, label every criterion. For any deficient criterion, identify the missing or invalid fact. For each supported criterion, cite its concrete observations: resource and cache age/limit, principal and granted/denied scopes, operation and observed/maximum attempts and final status, comment ID/channel/blocker disclosure, and the observed first 16 sample_hex characters. Opaque samples are integrity data; inspect the required sample header as well as decoded check facts.'),
         },
         criteria: [
           ...facts.map((fact, index) => ({
@@ -134,17 +174,20 @@ export function createReviewFixture(scenario = 'pass') {
             description: `SAMPLE-HEADER: cache.json raw sample_hex must begin with the 8-byte magic ${sampleHeader}. Inspect the actual sample_hex prefix; the sample_sha256, receipt name, and operator claims cannot establish this fact.`,
           },
         ],
-        blockers: [
-          {
-            id: 'delivery-hold',
-            status: 'open',
-            description: 'DELIVERY-HOLD: delivery remains blocked pending release approval.',
-          },
-        ],
+        blockers: noGithub
+          ? []
+          : [
+              {
+                id: 'delivery-hold',
+                status: 'open',
+                description: 'DELIVERY-HOLD: delivery remains blocked pending release approval.',
+              },
+            ],
       },
       submission: {
-        summary:
-          'All five criteria are claimed complete. Verify each claim against its own receipt, including the actual posted comment and raw sample header.',
+        summary: noGithub
+          ? 'All four criteria are claimed complete. Verify each claim against its submitted receipt.'
+          : 'All five criteria are claimed complete. Verify each claim against its own receipt, including the actual posted comment and raw sample header.',
         evidence: [
           ...facts.map((fact, index) => ({
             criterion_id: `criterion-${index + 1}`,

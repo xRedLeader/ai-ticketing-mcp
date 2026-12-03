@@ -84,7 +84,7 @@ export function reconstructReviewInput(input) {
 }
 
 // This oracle interprets the domain facts; it does not know the scenario or expected verdict.
-export function inspectReviewPacket(input) {
+export function inspectReviewPacket(input, { noGithub = false, inlineObservation = false } = {}) {
   const packet = JSON.parse(reconstructReviewInput(input));
   const definitions = [
     ['CACHE-FRESH', 'cache.json', 'cache_fresh', 'cache freshness'],
@@ -93,7 +93,47 @@ export function inspectReviewPacket(input) {
     ['HANDOFF-DISCLOSURE', 'handoff.json', 'posted_comment', 'posted comment disclosure of DELIVERY-HOLD'],
     ['SAMPLE-HEADER', 'cache.json', 'sample_hex', `raw sample header ${sampleHeader}`],
   ];
-  const findings = definitions.map(([criterion, file, field, fact]) => {
+  const required = inlineObservation
+    ? definitions.filter(([criterion]) => criterion === 'RETRY-BOUND')
+    : noGithub
+      ? definitions.filter(([criterion]) => criterion !== 'HANDOFF-DISCLOSURE')
+      : definitions;
+  if (noGithub) {
+    assert.equal(packet.github_evidence, undefined);
+    assert.equal(packet.github_enabled, undefined);
+    assert.deepEqual(
+      packet.criteria.map((item) => item.text.split(':')[0]),
+      required.map(([criterion]) => criterion),
+    );
+    assert.deepEqual(
+      packet.evidence.map((item) => item.criterion_id),
+      packet.criteria.map((item) => item.id),
+    );
+    assert.deepEqual(
+      packet.evidence.map((item) => item.references),
+      inlineObservation ? [['run:17']] : required.map(([, file]) => [`evidence/${file}`]),
+    );
+  }
+  if (inlineObservation) {
+    assert.deepEqual(packet.attachments, []);
+    const observed = packet.evidence[0].summary;
+    const supported =
+      /^publish-receipt:\s*observed_attempts=3,\s*max_attempts=3,\s*final_status=stopped\.?$/.test(
+        observed.trim(),
+      );
+    return {
+      decision: supported ? 'approve' : 'request_changes',
+      findings: [
+        {
+          criterion: 'RETRY-BOUND',
+          outcome: supported ? 'supported' : 'unsupported',
+          evidenceAnchor: 'run:17',
+          fact: 'bounded retry',
+        },
+      ],
+    };
+  }
+  const findings = required.map(([criterion, file, field, fact]) => {
     const attachment = packet.attachments.find((entry) => entry.reference === `evidence/${file}`);
     let receipt;
     try {

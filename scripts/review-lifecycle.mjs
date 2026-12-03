@@ -14,6 +14,7 @@ import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createMcpServer } from '../src/mcp.js';
 import { fixture } from '../src/testing/contracts.js';
 import { createReviewFixture } from './fixtures/review-fixture.mjs';
+import { normalizer } from './fixtures/reference-metadata.js';
 import {
   inspectReviewPacket,
   mockReviewDecision,
@@ -22,6 +23,7 @@ import {
 } from './review-benchmark.mjs';
 
 export const lifecycleScenarios = ['missing-evidence', 'comment-blocker', 'wrong-header', 'provider-retry'];
+const noGithubScenarios = ['inline-observation', 'pass', 'missing-evidence', 'wrong-header'];
 const encoding = getEncoding('o200k_base');
 const tokens = (text) => encoding.encode(text, [], []).length;
 const hash = (text) => createHash('sha256').update(text).digest('hex');
@@ -114,20 +116,38 @@ async function provision(path, template) {
   }
 }
 
-function expectedFor(scenario) {
-  return createReviewFixture(scenario === 'provider-retry' ? 'comment-blocker' : scenario);
-}
-
-async function runArm(directory, base, identities, scenario, arm, model) {
-  const initial = expectedFor(scenario);
-  const repaired = createReviewFixture('pass');
+async function runArm(directory, base, identities, scenario, arm, model, noGithub) {
+  const initial = createReviewFixture(scenario === 'provider-retry' ? 'comment-blocker' : scenario, {
+    noGithub,
+  });
+  const inlineObservation = scenario === 'inline-observation';
+  const repaired = inlineObservation ? initial : createReviewFixture('pass', { noGithub });
   const evidenceRoot = join(directory, 'evidence');
   await mkdir(evidenceRoot, { recursive: true });
   for (const file of initial.files) await writeFile(join(directory, file.reference), file.text);
   const database = join(directory, 'ticketing.sqlite');
   await copyFile(base, database);
   const adapters = createSqliteAdapters(database);
-  const app = createApplication({ ...adapters, now: () => clock });
+  let githubCalls = 0;
+  const app = createApplication({
+    ...adapters,
+    now: () => clock,
+    ...(noGithub
+      ? {
+          github: {
+            repository: 'synthetic/unused',
+            required_checks: ['verify'],
+            check_app_id: 1,
+            provider: {
+              async inspect() {
+                githubCalls++;
+                throw new Error('Evidence-only review contacted GitHub');
+              },
+            },
+          },
+        }
+      : {}),
+  });
   const events = [];
   const stages = [];
   const repairs = [];
@@ -152,12 +172,21 @@ async function runArm(directory, base, identities, scenario, arm, model) {
   try {
     worker = await connect(app, identities.worker, 'worker', events, stage);
     reviewer = await connect(app, identities.reviewer, 'reviewer', events, stage);
-    for (const phase of ['deficient', 'repaired']) {
+    for (const phase of initial.expected.decision === 'approve'
+      ? ['first-pass']
+      : ['deficient', 'repaired']) {
       const phaseStarted = performance.now();
       stage.current = phase;
       const expected = phase === 'deficient' ? initial.expected : repaired.expected;
       const claim = await mutate(worker, 'work_claim', {});
+      if (noGithub) assert.equal(claim.context.github_enabled, false);
       if (phase === 'repaired') {
+        if (noGithub) {
+          const { items } = await worker.call('ticket_history', { ...project, kind: 'reviews', limit: 1 });
+          assert.equal(items[0].submission_id, stages[0].submission_id);
+          assert.equal(items[0].decision, 'request_changes');
+          assert.equal(items[0].feedback, stages[0].feedback);
+        }
         for (const file of repaired.files) {
           if (initial.files.find((old) => old.reference === file.reference)?.text === file.text) continue;
           await writeFile(join(directory, file.reference), file.text);
@@ -173,6 +202,11 @@ async function runArm(directory, base, identities, scenario, arm, model) {
         });
       }
       const current = await worker.call('ticket_get', project);
+      if (noGithub)
+        assert.deepEqual(
+          current.criteria.map((item) => item.text),
+          initial.review.detail.criteria.map((item) => item.description),
+        );
       const evidence = current.criteria.map((criterion, index) => ({
         criterion_id: criterion.id,
         result: 'pass',
@@ -187,13 +221,20 @@ async function runArm(directory, base, identities, scenario, arm, model) {
       });
       assert.equal(submitted.ticket.status, 'in_review');
       const detail = await reviewer.call('ticket_get', project);
+      if (noGithub) {
+        assert.equal(detail.github_enabled, false);
+        assert.equal(detail.ticket.github_pull_request, undefined);
+        assert.equal(detail.github_evidence, undefined);
+      }
       const history = await reviewer.call('ticket_history', {
         ...project,
         kind: 'submissions',
-        item_id: submitted.submission.id,
+        ...(noGithub ? { limit: 1 } : { item_id: submitted.submission.id }),
       });
-      const submission = history.items.find((item) => item.id === submitted.submission.id);
+      const submission = history.items[0];
       assert.ok(submission, 'Reviewer must retrieve the actual current submitted evidence.');
+      assert.equal(submission.id, submitted.submission.id);
+      assert.equal(submission.requirements_revision, detail.ticket.requirements_revision);
       const requests = [];
       let result;
       let failures = 0;
@@ -207,7 +248,9 @@ async function runArm(directory, base, identities, scenario, arm, model) {
             assert.equal(request.store, false);
             assert.equal(request.model, model);
             assert.doesNotMatch(body, /offline-lifecycle-mock-only/);
-            const assessment = inspectReviewPacket(request.input);
+            if (noGithub)
+              assert.deepEqual(JSON.parse(reconstructReviewInput(request.input)).criteria, current.criteria);
+            const assessment = inspectReviewPacket(request.input, { noGithub, inlineObservation });
             assert.deepEqual(
               assessment,
               expected,
@@ -282,8 +325,11 @@ async function runArm(directory, base, identities, scenario, arm, model) {
         assert.deepEqual(scoreReviewDecision(result, expected), { pass: true, errors: [] });
       }
       if (result.decision === 'approve') {
-        assert.equal(phase, 'repaired', 'An invalid initial ticket cannot be finalized.');
-        assert.deepEqual(inspectReviewPacket(requests.at(-1).reconstructedInput), repaired.expected);
+        assert.notEqual(phase, 'deficient', 'An invalid initial ticket cannot be finalized.');
+        assert.deepEqual(
+          inspectReviewPacket(requests.at(-1).reconstructedInput, { noGithub, inlineObservation }),
+          repaired.expected,
+        );
       }
       const recorded = await mutate(reviewer, 'ticket_review', {
         expected_revision: detail.ticket.revision,
@@ -291,8 +337,8 @@ async function runArm(directory, base, identities, scenario, arm, model) {
         decision: result.decision,
         feedback: result.feedback,
       });
-      assert.equal(recorded.ticket.status, phase === 'repaired' ? 'done' : 'ready');
-      if (phase === 'repaired')
+      assert.equal(recorded.ticket.status, phase === 'deficient' ? 'ready' : 'done');
+      if (result.decision === 'approve')
         assert.equal(
           (await adapters.storage.get('tickets', identities.ticketId)).approved_submission_id,
           submission.id,
@@ -310,10 +356,21 @@ async function runArm(directory, base, identities, scenario, arm, model) {
         submission_id: submission.id,
         observed_offline_stage_ms: Number((performance.now() - phaseStarted).toFixed(3)),
       });
+      if (noGithub) {
+        const reviews = await adapters.storage.find('reviews', { where: { submission_id: submission.id } });
+        assert.equal(reviews.length, 1);
+        assert.equal(reviews[0].actor_id, identities.reviewer.id);
+        assert.notEqual(reviews[0].actor_id, submission.actor_id);
+        assert.equal(reviews[0].decision, result.decision);
+      }
     }
     stage.current = 'verify-final';
     const final = await reviewer.call('ticket_get', project);
     assert.equal(final.ticket.status, 'done');
+    if (noGithub) {
+      assert.equal(githubCalls, 0);
+      assert.deepEqual(await adapters.storage.find('github_evidence', { where: project }), []);
+    }
     assert.equal(
       (await adapters.storage.get('tickets', identities.ticketId)).approved_submission_id,
       stages.at(-1).submission_id,
@@ -324,6 +381,7 @@ async function runArm(directory, base, identities, scenario, arm, model) {
       events,
       stages,
       repairs,
+      ...(noGithub ? { github_provider_calls: githubCalls } : {}),
       correct_finalized_tickets: 1,
       observed_offline_lifecycle_ms: performance.now() - started,
     };
@@ -335,13 +393,27 @@ async function runArm(directory, base, identities, scenario, arm, model) {
   }
 }
 
-export async function captureReviewLifecyclePair(scenario, { model = 'gpt-5-mini' } = {}) {
-  assert.ok(lifecycleScenarios.includes(scenario), `Unknown lifecycle scenario: ${scenario}`);
+export async function captureReviewLifecyclePair(scenario, { model = 'gpt-5-mini', noGithub = false } = {}) {
+  assert.ok(
+    (noGithub ? noGithubScenarios : lifecycleScenarios).includes(scenario),
+    `Unknown lifecycle scenario: ${scenario}`,
+  );
   const directory = await mkdtemp(join(tmpdir(), 'synthetic-review-lifecycle-'));
   try {
     const base = join(directory, 'base.sqlite');
-    const identities = await provision(base, createReviewFixture('pass'));
-    const baseline = await runArm(join(directory, 'baseline'), base, identities, scenario, 'baseline', model);
+    const identities = await provision(
+      base,
+      createReviewFixture(scenario === 'inline-observation' ? scenario : 'pass', { noGithub }),
+    );
+    const baseline = await runArm(
+      join(directory, 'baseline'),
+      base,
+      identities,
+      scenario,
+      'baseline',
+      model,
+      noGithub,
+    );
     const candidate = await runArm(
       join(directory, 'candidate'),
       base,
@@ -349,8 +421,9 @@ export async function captureReviewLifecyclePair(scenario, { model = 'gpt-5-mini
       scenario,
       'candidate',
       model,
+      noGithub,
     );
-    for (const phase of ['deficient', 'repaired']) {
+    for (const { phase } of baseline.stages) {
       const before = baseline.stages.find((entry) => entry.phase === phase).requests;
       const after = candidate.stages.find((entry) => entry.phase === phase).requests;
       if (after.length)
@@ -372,14 +445,43 @@ export async function captureReviewLifecyclePair(scenario, { model = 'gpt-5-mini
 
 function summarize(arm) {
   const groups = {};
+  const roles = {};
+  const normalize = normalizer(['review_id']);
+  let matchedTokens = 0;
+  let githubToolCalls = 0;
   for (const event of arm.events) {
     const key = `${event.boundary}/${event.operation}/${event.direction}`;
+    const referenceTokens = tokens(event.body);
     groups[key] ??= { messages: 0, bytes: 0, reference_tokens: 0 };
     groups[key].messages++;
     groups[key].bytes += Buffer.byteLength(event.body);
-    groups[key].reference_tokens += tokens(event.body);
+    groups[key].reference_tokens += referenceTokens;
+    if (arm.github_provider_calls !== undefined) {
+      if (event.boundary === 'mcp') {
+        const message = JSON.parse(event.body);
+        if (Object.hasOwn(message, 'result')) message.result = normalize(message.result);
+        else if (message.params) message.params = normalize(message.params);
+        matchedTokens += tokens(JSON.stringify(message));
+      } else matchedTokens += referenceTokens;
+      const role = event.role ?? 'mock_reviewer';
+      roles[role] ??= { round_trips: 0, request_reference_tokens: 0, response_reference_tokens: 0 };
+      roles[role][`${event.direction}_reference_tokens`] += referenceTokens;
+      if (event.direction === 'request') {
+        const message = JSON.parse(event.body);
+        if (event.boundary === 'provider-mock' || message.id !== undefined) roles[role].round_trips++;
+        if (
+          message.method === 'tools/call' &&
+          (message.params.name === 'ticket_github_refresh' ||
+            (message.params.name === 'profile_tool' &&
+              message.params.arguments?.name?.endsWith('.ticket_github_refresh')))
+        )
+          githubToolCalls++;
+      }
+    }
   }
   const all = Object.values(groups);
+  if (arm.github_provider_calls !== undefined)
+    assert.equal(githubToolCalls, 0, 'Evidence-only workflow called a GitHub tool');
   const count = (boundary, direction, operation) =>
     arm.events.filter(
       (event) =>
@@ -390,7 +492,12 @@ function summarize(arm) {
   return {
     correct_finalized_tickets: arm.correct_finalized_tickets,
     submitted_evidence_requests: count('mcp', 'request', 'ticket_submit'),
-    retrieved_submission_evidence_requests: count('mcp', 'request', 'ticket_history'),
+    retrieved_submission_evidence_requests: arm.events.filter(
+      (event) =>
+        event.direction === 'request' &&
+        event.operation === 'ticket_history' &&
+        JSON.parse(event.body).params.arguments.kind === 'submissions',
+    ).length,
     tool_discovery_requests: count('mcp', 'request', 'tools/list'),
     ticket_detail_requests: count('mcp', 'request', 'ticket_get'),
     recorded_review_requests: count('mcp', 'request', 'ticket_review'),
@@ -413,6 +520,14 @@ function summarize(arm) {
     provider_latency_ms: null,
     repair_generation_provider_tokens: null,
     groups,
+    ...(arm.github_provider_calls !== undefined
+      ? {
+          github_tool_calls: githubToolCalls,
+          github_provider_calls: arm.github_provider_calls,
+          matched_reference_tokens: matchedTokens,
+          roles,
+        }
+      : {}),
     stages: arm.stages.map(({ requests, submission_id: _submissionId, ...entry }) => ({
       ...entry,
       requests: requests.map(({ reconstructedInput: _input, ...request }) => request),
@@ -422,14 +537,20 @@ function summarize(arm) {
 
 export async function runReviewLifecycleBenchmark(options = {}) {
   const workflows = [];
-  for (const scenario of lifecycleScenarios) {
+  for (const scenario of options.noGithub ? noGithubScenarios : lifecycleScenarios) {
     const pair = await captureReviewLifecyclePair(scenario, options);
     const baseline = summarize(pair.baseline);
     const candidate = summarize(pair.candidate);
-    assert.ok(
-      candidate.wire_reference_tokens < baseline.wire_reference_tokens,
-      `${scenario}: measured lifecycle reference tokens must improve`,
-    );
+    if (scenario === 'inline-observation') {
+      assert.equal(candidate.model_requests, 1);
+      for (const role of ['worker', 'reviewer', 'mock_reviewer'])
+        assert.equal(candidate.roles[role].round_trips, baseline.roles[role].round_trips);
+      assert.equal(candidate.wire_messages, baseline.wire_messages);
+    } else
+      assert.ok(
+        candidate.wire_reference_tokens < baseline.wire_reference_tokens,
+        `${scenario}: measured lifecycle reference tokens must improve`,
+      );
     workflows.push({
       scenario,
       baseline,
@@ -451,12 +572,22 @@ export async function runReviewLifecycleBenchmark(options = {}) {
     };
   };
   return {
-    mode: 'offline-deterministic-ticket-lifecycle',
+    mode: options.noGithub ? 'offline-no-github-ticket-lifecycle' : 'offline-deterministic-ticket-lifecycle',
+    ...(options.noGithub
+      ? {
+          github_enabled: false,
+          no_workflow_token_regression: workflows.every(
+            ({ baseline, candidate }) =>
+              candidate.matched_reference_tokens <= baseline.matched_reference_tokens,
+          ),
+        }
+      : {}),
     model: options.model ?? 'gpt-5-mini',
     tokenizer:
       'js-tiktoken/o200k_base; every serialized actual MCP transport message and mock Responses request/response body; ordinary special-token text',
-    comparison:
-      'Baseline full packet with evidence preflight explicitly disabled; candidate compact packet with production evidence preflight default. Both clone the same provisioned SQLite ticket and perform the same deficient submission, repair, resubmission, and independent verifier transition to done.',
+    comparison: options.noGithub
+      ? 'Full packets without preflight versus compact packets with preflight on matching GitHub-disabled projects. Acceptance uses submitted observations and local receipts. Includes first-pass approval, absent evidence and a contradictory receipt.'
+      : 'Baseline full packet with evidence preflight explicitly disabled; candidate compact packet with production evidence preflight default. Both clone the same provisioned SQLite ticket and perform the same deficient submission, repair, resubmission, and independent verifier transition to done.',
     approval:
       'A simulated authorized verifier records approval only after the independent fixture oracle checks every current criterion and the correct latest submission is approved. Model recommendation alone does not finalize a ticket.',
     limitations: [
@@ -474,8 +605,9 @@ export async function runReviewLifecycleBenchmark(options = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const { values } = parseArgs({ options: { output: { type: 'string' } } });
-  const report = JSON.stringify(await runReviewLifecycleBenchmark(), null, 2) + '\n';
+  const { values } = parseArgs({ options: { output: { type: 'string' }, 'no-github': { type: 'boolean' } } });
+  const report =
+    JSON.stringify(await runReviewLifecycleBenchmark({ noGithub: values['no-github'] }), null, 2) + '\n';
   if (values.output) {
     const output = resolve(values.output);
     await mkdir(dirname(output), { recursive: true });

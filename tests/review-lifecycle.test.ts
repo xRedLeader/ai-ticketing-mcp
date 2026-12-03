@@ -6,6 +6,52 @@ import {
   discoverLifecycleTools,
   runReviewLifecycleBenchmark,
 } from '../scripts/review-lifecycle.mjs';
+// @ts-expect-error standalone packet oracle runs directly on Node.
+import { inspectReviewPacket } from '../scripts/review-benchmark.mjs';
+
+it('requires a concrete observation mapped to the current criterion on the GitHub-free inline path', () => {
+  const evidence = { criterion_id: 'criterion-1', summary: '', references: ['run:17'] };
+  const packet = {
+    criteria: [
+      { id: evidence.criterion_id, text: 'RETRY-BOUND: publish-receipt must stop after three attempts.' },
+    ],
+    evidence: [evidence],
+    attachments: [],
+  };
+  const inspect = () =>
+    inspectReviewPacket(JSON.stringify(packet), { noGithub: true, inlineObservation: true });
+  for (const summary of [
+    'Passed.',
+    'publish-receipt: observed_attempts=4, max_attempts=3, final_status=stopped.',
+    'skip-publish-receipt: observed_attempts=3, max_attempts=3, final_status=stopped.',
+    'publish-receipt: observed_attempts=3, max_attempts=3, final_status=stopped-early.',
+  ]) {
+    evidence.summary = summary;
+    assert.equal(inspect().decision, 'request_changes');
+  }
+  evidence.summary = 'publish-receipt: observed_attempts=3, max_attempts=3, final_status=stopped.';
+  assert.equal(inspect().decision, 'approve');
+  assert.throws(() =>
+    inspectReviewPacket(JSON.stringify({ ...packet, github_evidence: { status: 'passed' } }), {
+      noGithub: true,
+      inlineObservation: true,
+    }),
+  );
+  evidence.criterion_id = 'different-criterion';
+  assert.throws(inspect);
+});
+
+it('isolates the inline preflight cost from generated MCP identifiers in the GitHub-free comparison', async () => {
+  const report = await runReviewLifecycleBenchmark({ noGithub: true });
+  const { baseline, candidate } = report.workflows.find(
+    (workflow: { scenario: string }) => workflow.scenario === 'inline-observation',
+  );
+  const providerDelta =
+    candidate.roles.mock_reviewer.request_reference_tokens -
+    baseline.roles.mock_reviewer.request_reference_tokens;
+  assert.equal(candidate.matched_reference_tokens - baseline.matched_reference_tokens, providerDelta);
+  assert.equal(report.no_workflow_token_regression, providerDelta <= 0);
+});
 
 it('retrieves every discovery page and requires the operations before starting the lifecycle', async () => {
   const calls: unknown[] = [];
