@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -601,7 +601,7 @@ export async function scanReviews({
   }
 }
 
-async function inspectReceipt(root, path, reference) {
+async function inspectReceipt(root, path, reference, ticketId, workspace) {
   let file;
   try {
     file = await realpath(path);
@@ -621,6 +621,21 @@ async function inspectReceipt(root, path, reference) {
   }
   try {
     if (!inside(root, file)) return { status: 'unavailable' };
+    const uploads = join(root, 'ticket-uploads');
+    let pinned;
+    if (inside(uploads, file) || inside(uploads, path)) {
+      const prefix = `.review-evidence/ticket-uploads/${ticketId}/`;
+      if (
+        !uuid.test(ticketId ?? '') ||
+        !reference.startsWith(prefix) ||
+        resolve(workspace, reference) !== file
+      )
+        return { status: 'unavailable' };
+      pinned = /^([a-f0-9]{64})-[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.(?:json|jsonl|md|txt|log|csv)$/i.exec(
+        reference.slice(prefix.length),
+      )?.[1];
+      if (!pinned) return { status: 'unavailable' };
+    }
     const before = await lstat(file, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n) return { status: 'unavailable' };
     const handle = await open(
@@ -650,6 +665,11 @@ async function inspectReceipt(root, path, reference) {
       )
         return { status: 'unavailable' };
       const complete = info.size === BigInt(bytesRead);
+      if (
+        pinned &&
+        (!complete || createHash('sha256').update(buffer.subarray(0, bytesRead)).digest('hex') !== pinned)
+      )
+        return { status: 'unavailable' };
       return {
         status: complete ? 'complete' : 'truncated',
         attachment: {
@@ -681,7 +701,7 @@ async function readEvidence({ evidenceRoot, workspace }, submission) {
       ? { status: 'external' }
       : reads === 8
         ? { status: 'deferred' }
-        : await inspectReceipt(root, path, reference);
+        : await inspectReceipt(root, path, reference, submission.ticket_id, workspace);
     if (receipt.attachment?.text !== undefined) reads++;
     receipts.set(reference, receipt);
   }

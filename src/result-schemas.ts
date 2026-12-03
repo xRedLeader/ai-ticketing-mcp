@@ -927,6 +927,12 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
   work_release: ticketReceipt,
   ticket_checkpoint: z.object({ ticket: ticketReceipt, checkpoint: noteReceipt }),
   ticket_note: z.object({ ticket: ticketReceipt, note: noteReceipt }),
+  ticket_evidence_upload: z.object({
+    ticket_id: id,
+    reference: z.string(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    bytes: z.int().positive(),
+  }),
   ticket_submit: z.object({
     ticket: ticketReceipt,
     submission: submission.pick({
