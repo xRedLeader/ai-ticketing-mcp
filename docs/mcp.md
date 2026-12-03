@@ -182,3 +182,34 @@ Planner/reviewer/full profiles expose `ticket_github_refresh`. Contributors/admi
 `project_create`, `project_update`, `tickets_create`, and `ticket_update` accept optional `execution_hints:{model,effort}`. Strings are trimmed and bounded to 128/32 characters; empty/null fields and empty/null objects clear the local override. Updates replace the local object; omitted objects remain unchanged. Current ticket details/context merge ticket fields over project defaults as `effective_execution_hints`, omitted when absent. Compact lists/receipts omit hints. These values are advisory and provider-neutral; the real consuming SDK must validate model and effort support. Hint changes update revisions/fingerprints without invalidating requirements or live claims.
 
 With an operator [client capability registry](client-capabilities.md), matching enforces model/effort support and permits pinned `client_id`, `operating_system`, and `environment` hints. `work_next`/`work_claim.client_id` cannot override pins. Claims persist the exact client selection; trusted dispatch rechecks current hints, membership, eligibility and freshness before host admission. Mismatches provide bounded actionable reasons, without adding catalog tools or self-registration permissions.
+
+## Upload evidence for a ticket
+
+`ticket_evidence_upload` accepts one UTF-8 text receipt and returns its ticket ID, byte count, SHA-256 and a relative `reference`. From bare HTTP `/mcp`, use `profile_tool` with `name: "full.ticket_evidence_upload"`. The full profile also exposes the tool directly. Project contributors and admins can upload files with the `ticketing:write` scope. Each ticket accepts up to 128 files. Each file can contain 1 to 16,384 bytes and must have a JSON, JSONL, Markdown, text, log or CSV extension.
+
+Use the SDK helper from the checkout to keep file bytes out of the model conversation. Set `TICKETING_ACCESS_TOKEN` in the helper's environment to a short-lived access token for the destination. For example, in PowerShell:
+
+```powershell
+node examples/upload-ticket-evidence.mjs https://mcp.example.org/mcp $projectId GAME-361 ./summary.md ./debug/receipt.json ./release/receipt.json
+```
+
+The helper prints one JSON receipt per file. Put each returned `reference` in the corresponding criterion's `ticket_submit.evidence[].references`. The helper uses deterministic retry keys, and identical basenames with different bytes receive distinct references. An upload stages bytes without changing ticket status or editing an existing submission. A ticket already in review needs a new submission through the ordinary workflow to cite new receipts. File-backed automatic review reads up to eight complete attachments and checks the ticket identity and digest on uploaded receipts before using them. Raw MCP profiling, when enabled, captures the upload request, including its base64 body.
+
+### Provision upload storage
+
+Set `TICKETING_EVIDENCE_UPLOAD_ROOT` to an absolute directory for the MCP process. For each enabled project, provision `<root>/<PROJECT_KEY>/.review-evidence/ticket-uploads/`. The reviewer must see the same durable directory under its project workspace. Keep it writable only by the operator and the MCP service. Use a read-only mount for the reviewer. Back up the files alongside the ticket database. A shared-edge Compose override for one project looks like this:
+
+```yaml
+services:
+  app:
+    environment:
+      TICKETING_EVIDENCE_UPLOAD_ROOT: /srv/ticket-uploads
+    volumes:
+      - type: bind
+        source: ${TICKETING_STATE}/review-projects/GAME/.review-evidence/ticket-uploads
+        target: /srv/ticket-uploads/GAME/.review-evidence/ticket-uploads
+        bind:
+          create_host_path: false
+```
+
+Provision that source directory with write access for the app's container UID and read access for the reviewer before starting the app. The existing reviewer mount already covers it. Repeat the leaf mount for each enabled project. Use an operator-controlled storage quota appropriate to the deployment.

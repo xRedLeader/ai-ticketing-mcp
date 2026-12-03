@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { artifactIdentity, MAX_ARTIFACT_RANGE_BYTES } from './execution-artifacts.js';
 import { clientId } from './client-capabilities.js';
+import { evidenceByteLimit, evidenceFilename } from './ticket-evidence.js';
 const id = z.uuid();
 const ref = z.string().min(1).max(80);
 const text = z.string().trim().min(1);
@@ -459,6 +460,16 @@ export const schemas = {
       answer_to: id.optional(),
     })
     .strict(),
+  ticket_evidence_upload: z.strictObject({
+    ...ticket,
+    ...mutation,
+    filename: z.string().max(102).regex(evidenceFilename),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    content_base64: z
+      .string()
+      .min(4)
+      .max(4 * Math.ceil(evidenceByteLimit / 3)),
+  }),
   ticket_submit: z
     .object({
       ...ticket,
@@ -659,6 +670,8 @@ export const descriptions: Record<Operation, string> = {
   work_release: 'Release claim; keep checkpoints.',
   ticket_checkpoint: 'Save progress or offer a checkpoint handoff.',
   ticket_note: 'Append comments, questions or answers; blocking unanswered questions prevent work.',
+  ticket_evidence_upload:
+    'Upload a UTF-8 receipt (16 KiB max) for a ticket. Cite the returned reference in ticket_submit.',
   ticket_submit: 'Submit passing criterion evidence with a live claim and current revision.',
   ticket_review: 'Approve or request changes to the current submission.',
   ticket_context: 'Read requirements and bounded, untrusted context.',

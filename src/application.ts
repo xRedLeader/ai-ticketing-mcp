@@ -78,6 +78,7 @@ import {
   unavailableArtifact,
 } from './execution-artifacts.js';
 import { ClientCapabilities } from './client-capabilities.js';
+import { checkUploadedReferences, uploadTicketEvidence } from './ticket-evidence.js';
 import { dependencyJoin } from './dependency-join.js';
 import { pipelineIdentityError, type VerificationPipeline } from './verification-pipeline.js';
 import { inspectVerificationCache } from './execution-cache.js';
@@ -105,6 +106,7 @@ export interface ApplicationOptions {
   webhook?: WebhookTarget;
   executionRecipes?: readonly ExecutionRecipeRegistration[];
   executionArtifacts?: { directory: string; ttl_ms?: number };
+  evidenceUploadRoot?: string;
   clientCapabilities?: ClientCapabilities;
   executionStatus?: ExecutionStatusProvider;
 }
@@ -173,6 +175,7 @@ export class Application {
   private countTokens: (text: string) => number;
   private referenceTokenMetrics: boolean;
   private readonly autoAssignProjects: ReadonlySet<string>;
+  private readonly evidenceUploadRoot?: string;
   private readonly bindingReviewProjectId?: string;
   private readonly bindingReviewGeneration?: string;
   private readonly github?: GitHubConfiguration & { provider: GitHubProvider };
@@ -193,6 +196,7 @@ export class Application {
     token_accounting_failures: 0,
   };
   constructor(options: ApplicationOptions) {
+    this.evidenceUploadRoot = options.evidenceUploadRoot;
     ensure(
       options.bindingReviewProjectId === undefined || uuid.test(options.bindingReviewProjectId),
       'INVALID_CONFIG',
@@ -4820,6 +4824,8 @@ export class Application {
         });
         return { ticket, note };
       }
+      case 'ticket_evidence_upload':
+        return uploadTicketEvidence(this.evidenceUploadRoot, project.key, ticket.id, input);
       case 'ticket_submit': {
         this.version(ticket, input.expected_revision);
         await this.liveClaim(tx, ticket, actor, input.claim_token);
@@ -4844,6 +4850,7 @@ export class Application {
           'EVIDENCE_INCOMPLETE',
           'Supply passing evidence with references for every current criterion, without duplicates.',
         );
+        await checkUploadedReferences(this.evidenceUploadRoot, project.key, ticket.id, evidence);
         const submission: Submission = {
           requirements_snapshot: {
             title: ticket.title,

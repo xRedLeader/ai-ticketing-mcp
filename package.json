@@ -28,6 +28,7 @@
     "examples/review-decision.schema.json",
     "examples/codex-review.mjs",
     "examples/scoped-review-tool.mjs",
+    "examples/upload-ticket-evidence.mjs",
     "examples/review-observations.mjs",
     "README.md",
     "LICENSE",

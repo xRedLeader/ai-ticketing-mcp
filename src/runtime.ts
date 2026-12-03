@@ -66,6 +66,7 @@ export function createRuntime(env: NodeJS.ProcessEnv = process.env) {
     });
   }
   return createApplication({
+    evidenceUploadRoot: env.TICKETING_EVIDENCE_UPLOAD_ROOT,
     storage,
     search,
     embeddings,
