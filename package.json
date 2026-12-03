@@ -49,6 +49,7 @@
     "benchmark:review": "node scripts/review-benchmark.mjs",
     "benchmark:review:chunks": "node scripts/review-chunk-benchmark.mjs",
     "benchmark:review:lifecycle": "tsx scripts/review-lifecycle.mjs",
+    "benchmark:review:no-github": "tsx scripts/review-lifecycle.mjs --no-github",
     "benchmark:review:live": "node scripts/review-benchmark-live.mjs",
     "review:scorecard": "tsx scripts/review-scorecard.ts",
     "benchmark:claims": "tsx scripts/claim-benchmark.ts",
