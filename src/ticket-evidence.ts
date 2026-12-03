@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import { DomainError, ensure } from './contracts.js';
 
 export const evidenceByteLimit = 16_384;
@@ -19,25 +19,48 @@ export async function checkUploadedReferences(
   ticketId: string,
   evidence: { references: string[] }[],
 ) {
-  const uploads = evidence.flatMap((item) => item.references).filter((ref) => ref.startsWith(uploadPrefix));
-  if (!uploads.length) return;
+  const uploads = new Set(
+    evidence
+      .flatMap((item) => item.references)
+      .filter((ref) => {
+        if (/^[a-z][a-z\d+.-]*:\/\//i.test(ref)) return false;
+        const normalized = posix.normalize(ref.replaceAll('\\', '/')).toLowerCase();
+        return ref.startsWith(uploadPrefix) || ('/' + normalized).includes('/' + uploadPrefix);
+      }),
+  );
+  if (!uploads.size) return;
   const prefix = uploadPrefix + ticketId + '/';
   const directory = join(projectDirectory(root, projectKey), ticketId);
-  const files = await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT') return [];
-    throw new DomainError('UPLOAD_UNAVAILABLE', 'Check the project upload mount and permissions.');
-  });
-  const available = new Set(files.filter((f) => f.isFile()).map((f) => prefix + f.name));
-  ensure(
-    uploads.every(
-      (ref) =>
-        available.has(ref) &&
-        /^[a-f0-9]{64}-/.test(ref.slice(prefix.length)) &&
-        evidenceFilename.test(ref.slice(prefix.length + 65)),
-    ),
-    'EVIDENCE_INCOMPLETE',
-    'Use the exact references returned by ticket_evidence_upload for this ticket.',
-  );
+  const invalid = () =>
+    new DomainError(
+      'EVIDENCE_INCOMPLETE',
+      'Use intact files and the exact references returned by ticket_evidence_upload for this ticket.',
+    );
+  for (const ref of uploads) {
+    const leaf = ref.slice(prefix.length);
+    if (!ref.startsWith(prefix) || !/^[a-f0-9]{64}-/.test(leaf) || !evidenceFilename.test(leaf.slice(65)))
+      throw invalid();
+    const path = join(directory, leaf);
+    try {
+      const info = await lstat(path);
+      if (
+        !info.isFile() ||
+        info.nlink !== 1 ||
+        info.size > evidenceByteLimit ||
+        (await realpath(path)) !== path
+      )
+        throw invalid();
+      if (
+        createHash('sha256')
+          .update(await readFile(path))
+          .digest('hex') !== leaf.slice(0, 64)
+      )
+        throw invalid();
+    } catch (error) {
+      if (error instanceof DomainError || (error as NodeJS.ErrnoException).code === 'ENOENT') throw invalid();
+      throw new DomainError('UPLOAD_UNAVAILABLE', 'Check the project upload mount and permissions.');
+    }
+  }
 }
 
 async function syncDirectory(path: string) {

@@ -185,15 +185,15 @@ With an operator [client capability registry](client-capabilities.md), matching 
 
 ## Upload evidence for a ticket
 
-`ticket_evidence_upload` accepts one UTF-8 text receipt and returns its ticket ID, byte count, SHA-256 and a relative `reference`. From bare HTTP `/mcp`, use `profile_tool` with `name: "full.ticket_evidence_upload"`. The full profile also exposes the tool directly. Project contributors and admins can upload files with the `ticketing:write` scope. Each ticket accepts up to 128 files. Each file can contain 1 to 16,384 bytes and must have a JSON, JSONL, Markdown, text, log or CSV extension.
+`ticket_evidence_upload` accepts one UTF-8 text receipt and returns its ticket ID, byte count, SHA-256 and a relative `reference`. From bare HTTP `/mcp`, use `profile_tool` with `name: "full.ticket_evidence_upload"`. The full profile also exposes the tool directly. Project contributors and admins can upload files with the `ticketing:read` and `ticketing:write` scopes. Each ticket accepts up to 128 files. Each file can contain 1 to 16,384 bytes and must have a JSON, JSONL, Markdown, text, log or CSV extension.
 
-Use the SDK helper from the checkout to keep file bytes out of the model conversation. Set `TICKETING_ACCESS_TOKEN` in the helper's environment to a short-lived access token for the destination. For example, in PowerShell:
+Use the SDK helper from the checkout or application image to keep file bytes out of the model conversation. Set `TICKETING_ACCESS_TOKEN` in the helper's environment to a short-lived access token for the destination. For example, in PowerShell:
 
 ```powershell
 node examples/upload-ticket-evidence.mjs https://mcp.example.org/mcp $projectId GAME-361 ./summary.md ./debug/receipt.json ./release/receipt.json
 ```
 
-The helper prints one JSON receipt per file. Put each returned `reference` in the corresponding criterion's `ticket_submit.evidence[].references`. The helper uses deterministic retry keys, and identical basenames with different bytes receive distinct references. An upload stages bytes without changing ticket status or editing an existing submission. A ticket already in review needs a new submission through the ordinary workflow to cite new receipts. File-backed automatic review reads up to eight complete attachments and checks the ticket identity and digest on uploaded receipts before using them. Raw MCP profiling, when enabled, captures the upload request, including its base64 body.
+The helper prints one JSON receipt per file. Put each returned `reference` in the corresponding criterion's `ticket_submit.evidence[].references`. The helper uses deterministic retry keys, and identical basenames with different bytes receive distinct references. Submission checks the exact uploaded references and SHA-256 digests before releasing the claim. An upload stages bytes without changing ticket status or editing an existing submission. A ticket already in review needs a new submission through the ordinary workflow to cite new receipts. File-backed automatic review reads up to eight complete attachments and checks the ticket identity and digest on uploaded receipts before using them. Raw MCP profiling, when enabled, captures the upload request, including its base64 body.
 
 ### Provision upload storage
 

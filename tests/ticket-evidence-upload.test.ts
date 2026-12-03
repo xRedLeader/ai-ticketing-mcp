@@ -120,6 +120,11 @@ it('uploads from the SDK on bare HTTP and delivers only the pinned ticket bytes 
     hasCode('EVIDENCE_INCOMPLETE'),
   );
   await assert.rejects(submit(receipt.reference + '.txt'), hasCode('EVIDENCE_INCOMPLETE'));
+  await assert.rejects(submit('./' + receipt.reference), hasCode('EVIDENCE_INCOMPLETE'));
+  await assert.rejects(submit(receipt.reference.replaceAll('/', '\\')), hasCode('EVIDENCE_INCOMPLETE'));
+  await writeFile(file, 'changed before submission');
+  await assert.rejects(submit(receipt.reference), hasCode('EVIDENCE_INCOMPLETE'));
+  await writeFile(file, data);
   await submit(receipt.reference);
   const {
     items: [submission],
