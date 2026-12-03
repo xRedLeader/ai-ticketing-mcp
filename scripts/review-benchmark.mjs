@@ -314,11 +314,18 @@ export async function captureReviewBenchmarkPair(scenario = 'pass', { model = 'g
       assert.equal(calls, 1, `${scenario}/${format}: exactly one tool-free model request`);
       assert.equal(decision.decision, fixture.expected.decision);
       assert.deepEqual(scoreReviewDecision(decision, fixture.expected), { pass: true, errors: [] });
+      // Both measured arms use the current, independently pinned acceptance rubric.
+      assert.equal(
+        hash(capture.request.instructions),
+        '03445b0cf4004840413a31aae3044c1562e75f7f4ee57e716505ac866554cc72',
+      );
       if (format === 'full')
         assert.equal(
           capture.requestBody,
-          frozen,
-          'Full request must match the frozen pre-compaction wire contract',
+          frozen.replace(JSON.stringify(baselineInstructions), () =>
+            JSON.stringify(capture.request.instructions),
+          ),
+          'Only the review rubric differs from the frozen pre-compaction wire contract',
         );
       packets[format] = { ...capture, calls, decision };
     }

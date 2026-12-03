@@ -672,7 +672,8 @@ export const descriptions: Record<Operation, string> = {
   ticket_note: 'Append comments, questions or answers; blocking unanswered questions prevent work.',
   ticket_evidence_upload:
     'Upload a UTF-8 receipt (16 KiB max) for a ticket. Cite the returned reference in ticket_submit.',
-  ticket_submit: 'Submit passing criterion evidence with a live claim and current revision.',
+  ticket_submit:
+    'Submit each criterion’s observed result and references with a live claim and current revision.',
   ticket_review: 'Approve or request changes to the current submission.',
   ticket_context: 'Read requirements and bounded, untrusted context.',
   search: 'Search current records by text and meaning.',

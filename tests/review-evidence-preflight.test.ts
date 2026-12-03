@@ -25,6 +25,7 @@ async function fixture(t: TestContext) {
     references: string[][],
     preflight = true,
     criteria = references.map((_, i) => ({ id: 'c' + i })),
+    summaries: string[] = [],
   ) =>
     modelReview(
       {
@@ -37,7 +38,11 @@ async function fixture(t: TestContext) {
         detail: { ticket: { title: 'test', description: 'test' }, criteria, blockers: [] },
         submission: {
           summary: 'test',
-          evidence: references.map((refs, i) => ({ criterion_id: 'c' + i, references: refs })),
+          evidence: references.map((refs, i) => ({
+            criterion_id: 'c' + i,
+            summary: summaries[i],
+            references: refs,
+          })),
         },
       },
       async (_url: string, init: RequestInit) => {
@@ -114,4 +119,28 @@ it('routes ambiguous, truncated, inaccessible, external and deferred-only criter
     });
   }
   assert.equal(f.packets.length, 0);
+});
+
+it('delivers per-criterion observations with external references to the reviewer without fetching the references', async (t) => {
+  const f = await fixture(t);
+  const refs = [['run 17', 'https://example.invalid/pull/2'], ['tests/invoice.py']];
+  const summaries = [
+    'Run 17 applied the same payment twice. The ledger showed one debit of $12.',
+    'An empty invoice produced error EMPTY_INVOICE.',
+  ];
+  await f.review(refs, true, undefined, summaries);
+  assert.deepEqual(f.packets[0].attachments, []);
+  assert.deepEqual(
+    f.packets[0].evidence.map((entry: any) => entry.summary),
+    summaries,
+  );
+  assert.match(f.instructions[0]!, /each stated acceptance criterion/);
+  assert.match(f.instructions[0]!, /Deep code review is separate/);
+  assert.match(f.instructions[0]!, /bare link or unread excerpt proves no outcome/);
+  await assert.rejects(f.review(refs, true, undefined, [summaries[0]!, ' ']), {
+    code: 'REVIEW_EVIDENCE_INCOMPLETE',
+  });
+  const missing = await f.review([['evidence/missing.txt']], true, undefined, summaries);
+  assert.equal(missing.decision, 'request_changes');
+  assert.equal(f.packets.length, 1);
 });
