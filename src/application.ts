@@ -3956,7 +3956,7 @@ export class Application {
             name: data.name,
             instructions: data.instructions,
             policy: data.policy,
-            github_enabled: data.github_enabled ?? false,
+            ...(data.github_enabled !== undefined ? { github_enabled: data.github_enabled } : {}),
             ...(reviewerId ? { reviewer_actor_id: reviewerId } : {}),
             ...(data.scheduling_policy ? { scheduling_policy: data.scheduling_policy } : {}),
             ...(data.execution_hints ? { execution_hints: data.execution_hints } : {}),
