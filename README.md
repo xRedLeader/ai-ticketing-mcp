@@ -55,21 +55,7 @@ The second chat should recover **“Resume from step two”** and the original a
 
 ## From claim to independent review
 
-```mermaid
-sequenceDiagram
-    accTitle: Claim, submission, and independent review
-    accDescr: The worker owns the claim and submits evidence. A separate verifier reads it and records a decision.
-    participant W as Worker
-    participant T as Ticketing MCP
-    participant R as Independent verifier
-    W->>T: Claim a ready ticket
-    T-->>W: Criteria, blockers and claim token
-    W->>T: Save checkpoint and remaining work
-    W->>T: Submit an observation for each criterion
-    R->>T: Read current criteria and submission
-    T-->>R: Evidence and references to original receipts
-    R->>T: Approve or request changes
-```
+![A worker claims a ticket, receives its criteria, blockers and claim token, then checkpoints and submits evidence. An independent verifier checks each criterion and its receipts. Approval moves the ticket to done. A request for changes returns it to ready.](docs/independent-review.png)
 
 - **Recover just enough context.** A claim includes a compact brief. When a required checkpoint or receipt exceeds the token budget, the response identifies the exact follow-up read. Heartbeats and change polling can run between model turns. [Context and retrieval](docs/mcp.md#context-and-retrieval) · [SDK example](examples/claim-maintenance.ts)
 - **Split work without losing ownership.** Agents claim ready tickets atomically. They can checkpoint before a long-running check, or hand a claim to a named successor who acknowledges it with fresh credentials. [Durable wakes](docs/durable-wakes.md) · [Claim handoff](docs/claim-handoff.md)
