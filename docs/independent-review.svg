@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="350" viewBox="0 0 420 350" role="img" aria-labelledby="title desc">
+  <title id="title">From claim to independent review</title>
+  <desc id="desc">A worker claims a ready ticket and gets the criteria, blockers and claim token. The worker saves a checkpoint and submits evidence. A separate verifier reads the current criteria, evidence and original receipts, then approves or requests changes.</desc>
+  <rect width="420" height="350" rx="14" fill="#10283a"/>
+  <g fill="none" stroke="#6fafaa" stroke-width="2">
+    <path d="M29 34v180m0 0v78q0 6 6 6h17"/>
+    <path d="M29 287v38q0 6 6 6h17"/>
+  </g>
+  <g fill="#10283a" stroke="#82d7c3" stroke-width="3">
+    <circle cx="29" cy="32" r="7"/>
+    <circle cx="29" cy="120" r="7"/>
+    <circle cx="29" cy="208" r="7"/>
+  </g>
+  <g font-family="DejaVu Sans, sans-serif">
+    <g fill="#f0f6f7" font-weight="bold" font-size="20">
+      <text x="51" y="39">Worker claims a ready ticket</text>
+      <text x="51" y="127">Worker submits evidence</text>
+      <text x="51" y="215">Independent verifier reviews</text>
+    </g>
+    <g fill="#cee0e6" font-size="17">
+      <text x="51" y="66">MCP returns the criteria, blockers</text>
+      <text x="51" y="88">and claim token.</text>
+      <text x="51" y="154">Save a checkpoint and remaining work.</text>
+      <text x="51" y="176">Submit an observation for each criterion.</text>
+      <text x="51" y="242">Read the current criteria and submission.</text>
+      <text x="51" y="264">Check the evidence and original receipts.</text>
+    </g>
+    <g font-size="17">
+      <text x="59" y="304" fill="#a6e8d6">Approve</text>
+      <text x="59" y="337" fill="#ffdaab">Request changes</text>
+      <g fill="#f0f6f7" font-family="DejaVu Sans Mono, monospace">
+        <text x="273" y="304">done</text>
+        <text x="273" y="337">ready</text>
+      </g>
+    </g>
+  </g>
+  <g fill="none" stroke="#8cabab" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M213 298h45m-5-5 5 5-5 5M213 331h45m-5-5 5 5-5 5"/>
+  </g>
+</svg>
