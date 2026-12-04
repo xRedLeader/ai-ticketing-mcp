@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="166" viewBox="0 0 960 166" role="img" aria-labelledby="title desc">
+  <title id="title">A checkpoint survives a fresh chat</title>
+  <desc id="desc">One agent writes “Resume from step two” to ticket DEMO-1. A second agent reads the same checkpoint in a new session.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#10243a"/>
+      <stop offset="1" stop-color="#172f39"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="166" rx="14" fill="url(#background)"/>
+  <g fill="none" stroke="#73d5c2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M218 83h64m-7-6 7 6-7 6M670 83h64m-7-6 7 6-7 6"/>
+    <path d="M46 42h32a5 5 0 0 1 5 5v14a5 5 0 0 1-5 5H60l-9 7v-7h-5a5 5 0 0 1-5-5V47a5 5 0 0 1 5-5Z"/>
+    <path d="M54 54h16"/>
+    <path d="M764 42h32a5 5 0 0 1 5 5v14a5 5 0 0 1-5 5h-18l-9 7v-7h-5a5 5 0 0 1-5-5V47a5 5 0 0 1 5-5Z"/>
+    <path d="m770 55 4 4 9-10"/>
+  </g>
+  <rect x="300" y="24" width="352" height="118" rx="10" fill="#193c47" stroke="#568d8c"/>
+  <g font-family="system-ui, sans-serif">
+    <g fill="#f1f7f5" font-size="22" font-weight="600">
+      <text x="40" y="104">First chat</text>
+      <text x="758" y="104">Fresh chat</text>
+    </g>
+    <g fill="#c3d7dc" font-size="17">
+      <text x="40" y="129">Write a checkpoint</text>
+      <text x="758" y="129">Read ticket context</text>
+    </g>
+    <g fill="#99ead6" font-family="ui-monospace, monospace" font-size="16">
+      <text x="322" y="58">DEMO-1</text>
+      <text x="630" y="58" text-anchor="end">checkpoint</text>
+    </g>
+    <path d="M322 72h308" stroke="#456975"/>
+    <text x="322" y="109" fill="#fff" font-size="25" font-weight="600">Resume from step two</text>
+  </g>
+</svg>
