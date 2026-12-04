@@ -6,13 +6,14 @@ AI Ticketing MCP is a headless coordination system for humans and AI agents work
 
 This is the target experience. For what ships in your checkout and how to run it, see the [current README](README.md).
 
-## A ticket from plan to accepted change
+## Ticket flow today
+
+A ticket starts in `backlog` or `ready`. The diagram follows active work through acceptance. A coordinator can also move a ticket to `cancelled` with a reason.
 
 ```mermaid
 flowchart TD
-    plan["Plan criteria and dependencies"] --> ready["Ready when prerequisites are met"]
-    ready --> claim["Claim ticket and load current context"]
-    claim --> work["Implement in an isolated worktree"]
+    plan["Plan criteria and dependencies"] --> ready["ready"]
+    ready -->|Claim after prerequisites are met| work["in_progress · implement and verify"]
     work -->|Verification or external result needed| checkpoint["Checkpoint and register a wake condition"]
     checkpoint --> wait["Run or wait outside model turns"]
     wait -->|Condition met| revalidate{"Safe to resume?"}
@@ -21,19 +22,37 @@ flowchart TD
     resume --> work
     revalidate -->|Requirements changed| plan
     revalidate -->|Intervention needed| attention
-    work -->|Evidence complete| submit["Submit evidence for the current revision"]
-    submit --> review{"Independent review"}
-    review -->|Changes requested| ready
-    review -->|Approved| accepted["Accepted"]
-    accepted --> integrate["Integrate and merge with authorization"]
+    work --> submit["Submit passing evidence for each current criterion"]
+    submit -->|Self policy| done["done"]
+    submit -->|Independent or human policy| review["in_review · assess submitted evidence"]
+    github["Optional GitHub checks for the bound PR head"] -.->|When enabled and configured| review
+    review -->|Advisory recommendation| pending["Await verifier sign-off"]
+    pending --> decision{"Binding ticket_review"}
+    review -->|Authorized verifier| decision
+    decision -->|Request changes| ready
+    decision -->|Approve| done
 ```
 
 1. **Plan.** A planner writes complete, testable criteria, defines dependencies, and records the capabilities the work needs. When creating a project that requires independent review, the planner explicitly selects an eligible reviewer and configures a dispatch target if review is automated. Role-specific model and effort preferences can be set on the project and overridden on a ticket.
 2. **Claim.** An eligible agent claims a ready ticket atomically and gets a compact packet with current requirements, project policy, blockers, and claim credentials. Work that can proceed independently runs in separate Git worktrees pinned to known commits. Capacity and budget limits govern how much starts at once.
 3. **Checkpoint and wait.** The agent records decisions and submits a registered verification recipe with a durable wake condition. The recipe keeps running after the agent exits. The companion handles heartbeats, change polling, and job status outside model turns. A test run, an exact-commit CI check, a blocking answer, or an accepted prerequisite can satisfy the condition.
 4. **Resume or hand off.** The companion checks current permissions, requirements, ownership, budget, and evidence before dispatching an existing client. A fresh agent can resume from the current packet and required exact reads without the previous chat. An explicit handoff gives the recipient a fresh claim token on acknowledgment and invalidates the previous token.
-5. **Submit and review.** The implementer submits criterion-level evidence against the current requirements revision. An independent reviewer gets the exact change, evidence, and relevant failures through their own MCP responses. They can inspect the original artifacts and approve or request changes against that submission. A changed requirement invalidates affected approvals and fences work on the superseded revision.
-6. **Integrate.** A dependent stream starts only when its required branches have accepted results for their current requirements. Integration uses the latest target commit and reruns checks affected by conflicts or changes. GitHub evidence and approvals bind to the exact commit. Publication follows the configured PR workflow, and merging to protected `main` requires explicit authorization.
+5. **Submit and review.** The reviewer compares observations and receipts with each criterion on the current submission. With `github_enabled: false` (the default), review proceeds on submitted evidence alone. An opted-in project can also use trusted CI results for the exact PR head. Under independent review, an assigned agent with binding authority can record the decision. Under human review, an authorized human signs off. An advisory recommendation leaves the ticket in `in_review`. Changed requirements invalidate affected approvals. [Review authority](docs/review-consent.md) · [GitHub evidence](docs/mcp.md#github-evidence)
+6. **Integrate.** Today, `done` records acceptance. A dependent stream can use the accepted result for the current requirements. Integration checks the latest target commit and reruns checks affected by conflicts or changes. Deep PR review, authorized merge, and deployment follow the project's delivery process.
+
+### Proposed delivery gates inside `in_review`
+
+The SELF proposal would let a project track delivery after acceptance. Each arrow shows which record unlocks the next one.
+
+```mermaid
+flowchart TD
+    accepted["Acceptance criteria verified against submitted evidence"]
+    accepted --> pr["Record the deep PR review decision"]
+    accepted --> merge["Record the merged revision"]
+    merge --> deploy["Record the deployed revision and environment"]
+```
+
+The PR review decision comes from the project's review process. A passing CI check alone cannot supply it. Which gate would move a ticket to `done` or unblock dependent tickets is still open.
 
 ## Work that survives interruption
 
