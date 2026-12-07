@@ -5643,25 +5643,36 @@ export class Application {
     }
     const project = await this.access(this.storage, actor, input.project_id);
     switch (operation) {
-      case 'ticket_list':
+      case 'ticket_list': {
+        const tickets = await this.storage.find('tickets', {
+          where: {
+            project_id: project.id,
+            ...(this.storage.researchSpikes ? { work_kind: 'delivery' as const } : {}),
+            ...(input.parent_id
+              ? { parent_id: (await this.ticket(this.storage, project.id, input.parent_id)).id }
+              : {}),
+            ...(input.status ? { status: input.status } : {}),
+          },
+          order: [
+            { field: 'created_at', direction: 'desc' },
+            { field: 'id', direction: 'asc' },
+          ],
+          limit: input.limit,
+          offset: input.offset,
+        });
         return {
-          tickets: await this.storage.find('tickets', {
-            where: {
-              project_id: project.id,
-              ...(this.storage.researchSpikes ? { work_kind: 'delivery' as const } : {}),
-              ...(input.parent_id
-                ? { parent_id: (await this.ticket(this.storage, project.id, input.parent_id)).id }
-                : {}),
-              ...(input.status ? { status: input.status } : {}),
-            },
-            order: [
-              { field: 'created_at', direction: 'desc' },
-              { field: 'id', direction: 'asc' },
-            ],
-            limit: input.limit,
-            offset: input.offset,
-          }),
+          tickets:
+            input.view === 'queue'
+              ? tickets.map(({ id, key, status, revision, requirements_revision }) => ({
+                  id,
+                  key,
+                  status,
+                  revision,
+                  requirements_revision,
+                }))
+              : tickets,
         };
+      }
       case 'spike_list':
         return this.storage.readSnapshot(async (reader) => {
           await this.access(reader, await this.actor(actorId, reader), project.id);

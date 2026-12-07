@@ -890,7 +890,9 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
   }),
   member_set: member.extend({ role: z.enum(['reader', 'contributor', 'verifier', 'admin', 'none']) }),
   tickets_create: z.object({ tickets: z.array(ticketReceipt) }),
-  ticket_list: z.object({ tickets: z.array(ticketSummary) }),
+  ticket_list: z.object({
+    tickets: z.array(z.union([ticketSummary, ticketReceipt.omit({ project_id: true }).strict()])),
+  }),
   ticket_update: ticketReceipt,
   ticket_transition: ticketReceipt,
   ticket_get: z.object({
