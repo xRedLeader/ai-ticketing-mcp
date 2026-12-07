@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { once } from 'node:events';
+import { acceptsCatalogGzip } from '../src/catalog-http.js';
+import { createHttpServer } from '../src/http.js';
+import type { Application } from '../src/application.js';
+
+it('negotiates catalog gzip only for an acceptable content coding', () => {
+  for (const value of ['gzip', 'br, GZIP', '*;q=0.5', 'gzip;q=0.7, identity;q=0.5'])
+    assert.equal(acceptsCatalogGzip(value), true, value);
+  for (const value of [undefined, '', 'br', 'gzip;q=0, *;q=1', 'gzip;q=0.2, identity;q=1', 'gzip;q=oops'])
+    assert.equal(acceptsCatalogGzip(value), false, value);
+});
+
+it('keeps catalog schemas identical across encodings and leaves other responses alone', async () => {
+  const server = createHttpServer({ execute: async () => ({ projects: [] }) } as unknown as Application, {
+    publicUrl: 'http://127.0.0.1',
+    issuer: 'http://127.0.0.1',
+    authenticate: async () => ({ actorId: 'fixture', scopes: new Set(['ticketing:read']) }),
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const post = (
+      profile: string,
+      encoding: string,
+      method: string,
+      params = {},
+      accept = 'application/json, text/event-stream',
+    ) =>
+      fetch('http://127.0.0.1:' + address.port + '/mcp' + profile, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept, 'accept-encoding': encoding },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+    for (const profile of ['', '?profile=planner', '?profile=full']) {
+      const plain = await post(profile, 'identity', 'tools/list');
+      const zipped = await post(profile, 'gzip', 'tools/list');
+      assert.equal(plain.status, 200);
+      assert.equal(zipped.status, 200);
+      assert.equal(plain.headers.get('content-encoding'), null);
+      assert.equal(zipped.headers.get('content-encoding'), 'gzip');
+      assert.match(zipped.headers.get('vary') ?? '', /Accept-Encoding/i);
+      assert.deepEqual(await zipped.json(), await plain.json());
+    }
+    for (const [method, params] of [
+      ['tools/call', { name: 'project_list', arguments: {} }],
+      ['ping', {}],
+    ] as const) {
+      const result = await post('', 'gzip', method, params);
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get('content-encoding'), null);
+      await result.arrayBuffer();
+    }
+    const denied = await post('', 'gzip', 'tools/list', {}, 'application/json');
+    assert.equal(denied.status, 406);
+    assert.equal(denied.headers.get('content-encoding'), null);
+    await denied.arrayBuffer();
+  } finally {
+    const closed = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
+});

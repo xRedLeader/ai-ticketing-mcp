@@ -10,6 +10,7 @@ import type { Application } from './application.js';
 import { parseMcpProfile } from './profiles.js';
 import type { ProfileRecorder } from './profiling.js';
 import type { TimingRecorder } from './server-timing.js';
+import { acceptsCatalogGzip, CatalogHttpTransport } from './catalog-http.js';
 
 export interface HttpConfig {
   publicUrl: string;
@@ -195,10 +196,14 @@ export function createHttpServer(app: Application, config: HttpConfig) {
         beginRunWait: () => beginRunWait(principal.actorId),
         onDemand: profiles.length === 0,
       });
-      const transport = new NodeStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-        enableJsonResponse: true,
-      });
+      const catalog =
+        parsed && typeof parsed === 'object' && 'method' in parsed && parsed.method === 'tools/list';
+      if (catalog) res.setHeader('Vary', 'Accept-Encoding');
+      const options = { sessionIdGenerator: undefined, enableJsonResponse: true };
+      const transport =
+        catalog && acceptsCatalogGzip(req.headers['accept-encoding'])
+          ? new CatalogHttpTransport(options)
+          : new NodeStreamableHTTPServerTransport(options);
       res.once('close', () => {
         disconnect.abort();
         void mcp.close().catch(() => {});
@@ -210,7 +215,9 @@ export function createHttpServer(app: Application, config: HttpConfig) {
           actorId: principal.actorId,
         }) ?? transport;
       await mcp.connect(config.timing?.wrapTransport(profiled, 'http', profile) ?? profiled);
-      await transport.handleRequest(req, res, parsed);
+      if (transport instanceof CatalogHttpTransport)
+        await transport.respond(req, res, parsed, requestUrl, disconnect.signal);
+      else await transport.handleRequest(req, res, parsed);
     } catch (error) {
       if (res.destroyed) return;
       if (res.headersSent) {
