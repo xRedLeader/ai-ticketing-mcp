@@ -59,7 +59,12 @@ it('keeps catalog schemas identical across encodings and leaves other responses 
     assert.equal(denied.headers.get('content-encoding'), null);
     await denied.arrayBuffer();
 
-    for (const encoding of ['br, identity;q=0', '*;q=0', 'gzip;q=0, identity;q=0']) {
+    for (const encoding of [
+      'br, identity;q=0',
+      '*;q=0',
+      'gzip;q=0, identity;q=0',
+      '*;q=0, identity;q=oops',
+    ]) {
       const refused = await post('', encoding, 'tools/list');
       assert.equal(refused.status, 406, encoding);
       assert.match(refused.headers.get('vary') ?? '', /Accept-Encoding/i);
@@ -77,6 +82,13 @@ it('keeps catalog schemas identical across encodings and leaves other responses 
     assert.equal(identityOnly.status, 200);
     assert.equal(identityOnly.headers.get('content-encoding'), null);
     await identityOnly.arrayBuffer();
+
+    for (const encoding of ['*;q=oops', 'br, identity;q=oops']) {
+      const fallback = await post('', encoding, 'tools/list');
+      assert.equal(fallback.status, 200, encoding);
+      assert.equal(fallback.headers.get('content-encoding'), null);
+      await fallback.arrayBuffer();
+    }
   } finally {
     const closed = once(server, 'close');
     server.close();
