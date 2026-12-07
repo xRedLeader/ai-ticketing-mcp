@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { createContextManifest } from '../examples/context-manifest.js';
+import { createContextManifest } from '../src/client.js';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createApplication } from '../src/application.js';
 import { createHttpServer } from '../src/http.js';
@@ -475,6 +475,92 @@ it('delivers exact retained context and all required pages after an authorized c
   const reviewed = await manifest.context(f.input, 'review');
   assert.equal(f.calls[reviewer]!.arguments.if_none_match, undefined);
   assert.notEqual(reviewed.context.fingerprint, warm.context.fingerprint);
+});
+
+it('discards retained packets when a session changes on the same SDK transport or an artifact request loses the session', async (t) => {
+  const f = await setup(t);
+  const client = await f.connect();
+  let sessionId = 'first-session';
+  Object.defineProperty(client.transport, 'sessionId', { get: () => sessionId });
+  const manifest = createContextManifest(client);
+  const first = await manifest.context(f.input, 'execution');
+  await manifest.context(f.input, 'execution');
+  assert.equal(f.calls.at(-1)!.arguments.if_none_match, first.context.fingerprint);
+  sessionId = 'replacement-session';
+  const replaced = f.calls.length;
+  assert.deepEqual(await manifest.context(f.input, 'execution'), first);
+  assert.equal(f.calls[replaced]!.arguments.if_none_match, undefined);
+  assert.ok(f.calls.length - replaced > 1, 'Session loss recovers all required bodies.');
+
+  const callTool = client.callTool.bind(client);
+  client.callTool = async (request, ...rest) => {
+    if (request.name === 'artifact_read') throw new Error('MCP session lost');
+    return callTool(request, ...rest);
+  };
+  await assert.rejects(manifest.artifact(f.artifactInput), /MCP session lost/);
+  client.callTool = callTool;
+  const recovered = f.calls.length;
+  assert.deepEqual(await manifest.context(f.input, 'execution'), first);
+  assert.equal(f.calls[recovered]!.arguments.if_none_match, undefined);
+});
+
+it('returns actionable expired-mutation recovery and accepts a reconciled mutation only with a new live claim', async (t) => {
+  const f = await setup(t);
+  const client = await f.connect(undefined, 'worker');
+  const manifest = createContextManifest(client);
+  const original = await manifest.context(f.input, 'execution');
+  f.clock.now = new Date(f.clock.now.getTime() + 601_000);
+  const stale = await client.callTool({
+    name: 'ticket_checkpoint',
+    arguments: {
+      project_id: f.project.id,
+      ticket_id: f.ticket.id,
+      claim_token: f.initialClaim.claim.token,
+      idempotency_key: randomUUID(),
+      progress: 'Expired ownership must not record this progress.',
+    },
+  });
+  const error = (stale.structuredContent as any).error;
+  assert.equal(error.code, 'CLAIM_EXPIRED');
+  assert.deepEqual(error.details.recovery, {
+    read: 'ticket_context',
+    reclaim: 'work_claim',
+    compare: 'requirements_revision',
+    retry: 'new_mutation_with_fresh_claim_token_expected_revision_and_idempotency_key',
+  });
+  assert.equal(error.details.project_id, f.project.id);
+  assert.equal(error.details.ticket_id, f.ticket.id);
+  await f.call(f.admin.id, 'ticket_update', {
+    ticket_id: f.ticket.id,
+    expected_revision: original.context.ticket.revision,
+    description: 'Reconcile these updated requirements before retrying progress.',
+  });
+  const current = await manifest.context(f.input, 'execution');
+  assert.notEqual(
+    current.context.ticket.requirements_revision,
+    original.context.ticket.requirements_revision,
+  );
+  const reclaimed = await f.claim(f.ticket.id);
+  assert.notEqual(reclaimed.claim.token, f.initialClaim.claim.token);
+  await assert.rejects(
+    f.call(f.worker.id, 'ticket_checkpoint', {
+      ticket_id: f.ticket.id,
+      claim_token: f.initialClaim.claim.token,
+      progress: 'The former owner token remains rejected after reclaim.',
+    }),
+    hasCode('CLAIM_EXPIRED'),
+  );
+  const accepted = await client.callTool({
+    name: 'ticket_checkpoint',
+    arguments: {
+      project_id: f.project.id,
+      ticket_id: f.ticket.id,
+      claim_token: reclaimed.claim.token,
+      idempotency_key: randomUUID(),
+      progress: 'Reconciled work with the updated requirements after reclaim.',
+    },
+  });
+  assert.equal((accepted.structuredContent as any).ok, true);
 });
 
 for (const change of ['bearer', 'transient_bearer', 'profile', 'role', 'requirements'] as const)

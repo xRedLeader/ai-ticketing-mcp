@@ -373,6 +373,7 @@ export const schemas = {
     .object({
       ...project,
       ...page,
+      view: z.literal('queue').optional(),
       parent_id: ref.optional(),
       status: z.enum(['backlog', 'ready', 'in_progress', 'in_review', 'done', 'cancelled']).optional(),
     })
@@ -675,7 +676,8 @@ export const descriptions: Record<Operation, string> = {
     'Atomically create up to 50 tickets with acceptance criteria. Use status ready to make work claimable.',
   ticket_get: 'Read requirements, state, claim and blockers.',
   ticket_history: 'Page history. Follow returned offsets.',
-  ticket_list: 'List filtered project tickets.',
+  ticket_list:
+    'Filter by status. Use view=queue for compact IDs, keys, statuses and revisions. Page with offset.',
   ticket_update:
     'Edit a ticket with revision protection. Requirement changes revoke claims and invalidate affected approvals.',
   ticket_transition: 'Prepare, cancel, or reopen work. Completion must use submission and review.',

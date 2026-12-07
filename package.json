@@ -16,7 +16,8 @@
     "./contracts": "./dist/contracts.js",
     "./testing": "./dist/testing/contracts.js",
     "./postgres": "./dist/adapters/postgres.js",
-    "./sqlite": "./dist/adapters/sqlite.js"
+    "./sqlite": "./dist/adapters/sqlite.js",
+    "./client": "./dist/client.js"
   },
   "files": [
     "dist",
@@ -32,7 +33,9 @@
     "examples/review-observations.mjs",
     "README.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "docs/client-context-manifest.md",
+    "docs/client-claim-maintenance.md"
   ],
   "scripts": {
     "build": "tsc",
@@ -53,6 +56,7 @@
     "benchmark:review:live": "node scripts/review-benchmark-live.mjs",
     "review:scorecard": "tsx scripts/review-scorecard.ts",
     "benchmark:claims": "tsx scripts/claim-benchmark.ts",
+    "benchmark:profile:sqlite": "npm run build && node --test scripts/sqlite-profile-assessment.test.mjs",
     "profile:report": "tsx src/cli.ts profile-report",
     "walkthrough": "tsx scripts/walkthrough.ts",
     "format": "prettier --write .",

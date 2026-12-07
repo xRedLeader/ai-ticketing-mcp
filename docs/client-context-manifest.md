@@ -1,11 +1,11 @@
 # Client context manifest
 
-[The SDK example](../examples/context-manifest.ts) retains exact canonical context packets and artifact byte ranges in one client's memory. It uses the existing `ticket_context` fingerprint and stable success-envelope serialization; the server keeps no context cache or delta state. It adds no tools, profile changes, dependencies, or migrations.
+The public `ai-ticketing-mcp/client` SDK entry point retains exact canonical context packets and artifact byte ranges in one client's memory. It uses the existing `ticket_context` fingerprint and stable success-envelope serialization; the server keeps no context cache or delta state. The source examples re-export this implementation for existing callers.
 
 Use an already connected official SDK `Client`:
 
 ```ts
-import { createContextManifest } from '../examples/context-manifest.js';
+import { createContextManifest } from 'ai-ticketing-mcp/client';
 
 const manifest = createContextManifest(client);
 const packet = await manifest.context({ project_id, ticket_id, max_tokens: 4096 }, 'execution');
@@ -24,7 +24,11 @@ Only an exact locally retained complete packet supplies `if_none_match`. A match
 
 Artifact reuse first calls authorized `artifact_read` with `length:0`. Available status, SHA-256, size and all capture metadata must match the locally retained version. Every response includes an opaque `authorization_binding` computed after access checks from the authenticated actor, current project role and actual MCP profile; its bytes count toward the response budget. Any mismatch, including a bearer, role or profile change on the same SDK transport, forces full reads. Budget-limited responses are followed with advancing ranges until that request is satisfied or the server explicitly reports a capture gap or end of file. Each page's identity, authorization binding, offset, byte count and SHA-256 are checked; pages from different actors or artifact versions cannot be combined. The helper requires binding-enabled responses and fails closed when the binding is absent. Unavailable artifacts never fall back to old bytes.
 
-The manifest is private to the actual SDK `Client` and current transport/profile instructions. Another client, a fresh process, or reconnecting with another transport starts with no retained material, including when credentials are the same. Nothing is written to disk or exported for another role. Call `manifest.forget()` when dropping local material or to bound memory in a long-lived client. Current authorization, live claims, expected revisions, and independent review rules continue to control mutations.
+The manifest is private to the actual SDK `Client` and current transport, session ID and profile instructions. Another client, a fresh process, a changed session ID on the same transport, or reconnecting starts with no retained material, including when credentials are the same. A failed read also discards retained material. Nothing is written to disk or exported for another role. Call `manifest.forget()` when dropping local material, before reinitializing a transport without a session ID, or to bound memory in a long-lived client. Current authorization, live claims, expected revisions, and independent review rules continue to control mutations. Use [claim maintenance](client-claim-maintenance.md) beside model turns in a worker host.
+
+## Raw MCP callers
+
+Keep the exact complete context body together with every required checkpoint/history follow-up in the current worker's memory. Before using that packet again, call `ticket_context` with the same arguments plus `if_none_match: packet.fingerprint`. Treat `not_modified:true` as permission to reuse those retained bodies only after this authorized check; the response does not contain the bodies. Without the complete packet, omit `if_none_match` and recover the full response and all required follow-ups. If the fingerprint changes, discard the old packet and read its new required omissions. Discard retained material after reconnecting, session loss, authorization failure or profile change. Always present the resulting packet to the current model. A prior read by another actor or role cannot supply it.
 
 The helper makes retained material available to its caller; the caller must actually present it to the relevant worker or reviewer before recording information-delivery proof. A fingerprint, metadata result, another role's prior read, or this helper's return alone does not establish model delivery. Count every actual `Client.callTool` invocation, including metadata checks, required omissions, pagination, final context verification, fallback reads and failed attempts. Re-presenting a retained packet to a model still consumes that model's input budget.
 

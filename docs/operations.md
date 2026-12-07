@@ -186,6 +186,12 @@ Built-in adapters also expose `webhook_pending` (all unsent rows, including old 
 
 ## MCP profiling
 
+Run `npm run benchmark:profile:sqlite` with Node 24+ to test capture rollup, tool discovery, conditional context, ticket listing, and lease renewal locally. It builds the server, starts it on loopback HTTP, and writes a fresh synthetic SQLite database, captures, and `measurements.json` under the printed `.local/sqlite-profile-assessment-*` directory. The test compares clients completing the same tasks, uses a controlled clock for lease expiry, and closes the server when finished. Catalog projections and canonical results use reference tokens. HTTP entity sizes count bytes before decoding. No provider account is required.
+
+For a PostgreSQL rehearsal, supply `PROFILE_ASSESSMENT_POSTGRES_URL` for a new disposable database named `ticketing_profile_canary`. The probe requires an empty public schema. Use the same probe against an older build with `PROFILE_ASSESSMENT_LEGACY=1` and `PROFILE_ASSESSMENT_LEGACY_CLIENT_FILE` set to that release's original claim-maintenance example.
+
+Clients can negotiate gzip on HTTP `tools/list`. For queue scans, pass `view: "queue"` to `ticket_list` with a status filter and page with `offset`. The compact rows contain ticket ID, key, status, ticket revision and requirements revision. Omit `view` for the existing summary.
+
 ### Incremental offline report
 
 Run the rollup as a separate local process. Use a fresh output filename for each run and keep the same SQLite checkpoint. The CLI lowers its CPU scheduling priority. It checks digests of closed captures and tokenizes only new or changed runs. A resumed report describes the retained capture directories at scan time.

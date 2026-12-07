@@ -299,6 +299,13 @@ it('serves profile-specific HTTP catalogs and prompts without changing scope aut
             assert.match(String(text), /required omission before its dependent action/);
             assert.match(String(text), /requirements, authority, or lease change, read the current state/);
             assert.match(String(text), /replaying a claim receipt, read fresh ticket_context/);
+            assert.match(
+              String(text),
+              /createContextManifest and startClaimMaintenance from ai-ticketing-mcp\/client/,
+            );
+            assert.match(String(text), /ticket_context\.if_none_match before reuse/);
+            assert.match(String(text), /Renew before the returned claim\.expires_at/);
+            assert.match(String(text), /On CLAIM_EXPIRED: ticket_context, reclaim, compare requirements/);
           }
         }
         if (profile === 'executor') {
@@ -376,6 +383,19 @@ it('serves profile-specific HTTP catalogs and prompts without changing scope aut
     const root = new Client({ name: 'default-profile', version: '1' });
     try {
       await root.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`)));
+      const defaultGuide = await root.readResource({ uri: 'ticketing://guide' });
+      const defaultExecution = await root.getPrompt({ name: 'execution' });
+      const defaultMessage = defaultExecution.messages[0]?.content;
+      assert.ok(defaultMessage?.type === 'text');
+      for (const text of [root.getInstructions(), defaultGuide.contents[0]?.text, defaultMessage.text]) {
+        assert.match(
+          String(text),
+          /createContextManifest and startClaimMaintenance from ai-ticketing-mcp\/client/,
+        );
+        assert.match(String(text), /ticket_context\.if_none_match before reuse/);
+        assert.match(String(text), /Renew before the returned claim\.expires_at/);
+        assert.match(String(text), /On CLAIM_EXPIRED: ticket_context, reclaim, compare requirements/);
+      }
       const { tools } = await root.listTools();
       const router = tools.find((t) => t.name === 'profile_tool')!;
       assert.ok(router.outputSchema);

@@ -11,6 +11,13 @@ import defaultWorkerGuide from './worker-advice.json' with { type: 'json' };
 import { timePhase } from './server-timing.js';
 
 const artifactReadWithoutReview = schemas.artifact_read.omit({ ticket_id: true });
+// These run tools appear in several catalogs. All profiles advertise the same default dialect.
+const runCatalogSchemas = new Map<Operation, z.ZodType>(
+  (['run_submit', 'run_get', 'run_wait', 'run_cancel'] as const).map((op) => [
+    op,
+    schemas[op].meta({ $schema: undefined }),
+  ]),
+);
 const operationSchema = (operation: Operation, profile: McpProfile) =>
   operation === 'artifact_read' && profile !== 'reviewer' ? artifactReadWithoutReview : schemas[operation];
 // The default MCP dialect is JSON Schema 2020-12. Keep all constraints and omit its repeated URL.
@@ -172,7 +179,8 @@ export function createMcpServer(
           operation === 'project_list' && !guideFile && !http?.onDemand
             ? descriptions[operation] + ' Includes profile switching guidance.'
             : descriptions[operation],
-        inputSchema: http?.onDemand ? (compactWorkerSchemas.get(operation) ?? schema) : schema,
+        inputSchema:
+          (http?.onDemand ? compactWorkerSchemas.get(operation) : runCatalogSchemas.get(operation)) ?? schema,
         outputSchema: toolOutputSchema(operation, !!guideFile),
         annotations: {
           readOnlyHint: readOperations.has(operation),
@@ -223,7 +231,10 @@ export function createMcpServer(
             return success({
               name,
               description: descriptions[operation],
-              inputSchema: { type: 'object', ...z.toJSONSchema(schema, { io: 'input' }) },
+              inputSchema: {
+                type: 'object',
+                ...z.toJSONSchema(runCatalogSchemas.get(operation) ?? schema, { io: 'input' }),
+              },
             });
           const parsed = schema.safeParse(args);
           ensure(parsed.success, 'INVALID_INPUT', 'Arguments do not match the tool schema.', {

@@ -133,6 +133,7 @@ class Recorder implements ProfileRecorder {
   private handle?: FileHandle;
   private segmentNumber = 0;
   private writing?: Promise<void>;
+  private manifesting: Promise<void> = Promise.resolve();
   private closing?: Promise<void>;
   private ended = false;
   private disabled = false;
@@ -259,8 +260,15 @@ class Recorder implements ProfileRecorder {
       ...(this.errors.size ? { error_codes: [...this.errors] } : {}),
     };
     const path = join(this.runDirectory, 'run.json');
-    await writeFile(path + '.tmp', JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
-    await rename(path + '.tmp', path);
+    const text = JSON.stringify(data, null, 2) + '\n';
+    // A late transport callback can publish a manifest while close is publishing its final one.
+    this.manifesting = this.manifesting
+      .catch(() => {})
+      .then(async () => {
+        await writeFile(path + '.tmp', text, { mode: 0o600 });
+        await rename(path + '.tmp', path);
+      });
+    return this.manifesting;
   }
   private async nextSegment(seq: number) {
     await this.handle?.close();
@@ -401,6 +409,7 @@ class Recorder implements ProfileRecorder {
       await this.manifest().catch(() => {
         this.fail('MANIFEST_FAILED');
       });
+      while (this.writing) await this.writing;
     })().catch(() => {
       this.fail('CLOSE_FAILED');
     }));

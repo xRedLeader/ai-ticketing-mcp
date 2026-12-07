@@ -157,7 +157,12 @@ export async function scanReviews({
 
   const pending = [];
   for (let offset = 0; ; offset += 100) {
-    const { tickets } = await execute('ticket_list', { status: 'in_review', limit: 100, offset });
+    const { tickets } = await execute('ticket_list', {
+      status: 'in_review',
+      view: 'queue',
+      limit: 100,
+      offset,
+    });
     pending.push(...tickets);
     if (tickets.length < 100) break;
   }

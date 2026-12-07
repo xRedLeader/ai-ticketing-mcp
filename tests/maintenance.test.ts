@@ -1,7 +1,7 @@
 import { it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Client } from '@modelcontextprotocol/client';
-import { startClaimMaintenance } from '../examples/claim-maintenance.js';
+import { startClaimMaintenance } from '../src/client.js';
 
 const claim = {
   id: 'ticket',
@@ -283,7 +283,7 @@ it('catches up later pages immediately and tolerates events without data', async
   }
 });
 
-it('keeps the cursor after a failed page and backs off a nonadvancing page', async () => {
+it('keeps the cursor after a failed page and stops on a nonadvancing page', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });
   const cursors: number[] = [];
   const client = {
@@ -310,11 +310,174 @@ it('keeps the cursor after a failed page and backs off a nonadvancing page', asy
     mock.timers.tick(0);
     await flush();
     assert.equal(cursors.length, 3, 'A nonadvancing has_more page must not spin.');
+    mock.timers.tick(120_000);
+    await flush();
+    assert.equal(cursors.length, 3, 'A malformed page stops maintenance.');
   } finally {
     stop();
     mock.timers.reset();
   }
 });
+
+it('renews a nearly expired claim before its deadline and uses the returned lease for the next tick', async () => {
+  const now = Date.parse('2030-01-01T00:00:00Z');
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+  const short = { ...claim, expires_at: new Date(now + 2_000).toISOString() };
+  const heartbeats: number[] = [];
+  const client = {
+    async callTool(request: any) {
+      if (request.name === 'changes_since')
+        return { structuredContent: { ok: true, data: { next_cursor: 0, events: [] } } };
+      heartbeats.push(Date.now());
+      return {
+        structuredContent: {
+          ok: true,
+          data: { ...short, expires_at: new Date(Date.now() + 10_000).toISOString() },
+        },
+      };
+    },
+  } as unknown as Client;
+  const stop = startClaimMaintenance(client, short);
+  try {
+    mock.timers.tick(999);
+    await flush();
+    assert.deepEqual(heartbeats, []);
+    mock.timers.tick(1);
+    await flush();
+    assert.deepEqual(heartbeats, [now + 1_000]);
+    mock.timers.tick(4_999);
+    await flush();
+    assert.equal(heartbeats.length, 1);
+    mock.timers.tick(1);
+    await flush();
+    assert.deepEqual(heartbeats, [now + 1_000, now + 6_000]);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+it('bounds ambiguous heartbeat retries and preserves the exact request and idempotency key', async () => {
+  const now = Date.parse('2030-01-01T00:00:00Z');
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+  const requests: any[] = [];
+  const reasons: string[] = [];
+  const client = {
+    async callTool(request: any) {
+      requests.push(structuredClone(request));
+      throw new Error('acknowledgment lost');
+    },
+  } as unknown as Client;
+  const stop = startClaimMaintenance(
+    client,
+    { ...claim, expires_at: new Date(now + 600_000).toISOString() },
+    { onStop: (error) => reasons.push(error.code) },
+  );
+  try {
+    mock.timers.tick(120_000);
+    await flush();
+    mock.timers.tick(1_000);
+    await flush();
+    mock.timers.tick(1_000);
+    await flush();
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[1], requests[0]);
+    assert.deepEqual(requests[2], requests[0]);
+    assert.deepEqual(reasons, ['MAINTENANCE_RETRY_EXHAUSTED']);
+    mock.timers.tick(600_000);
+    await flush();
+    assert.equal(requests.length, 3);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+it('aborts a hung heartbeat at the known expiration and never resumes after a late acknowledgment', async () => {
+  const now = Date.parse('2030-01-01T00:00:00Z');
+  mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+  const short = { ...claim, expires_at: new Date(now + 2_000).toISOString() };
+  let signal: AbortSignal | undefined;
+  let finish!: (value: unknown) => void;
+  const pending = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const reasons: string[] = [];
+  let calls = 0;
+  const client = {
+    async callTool(_request: unknown, options: { signal: AbortSignal; timeout: number }) {
+      calls++;
+      signal = options.signal;
+      assert.ok(options.timeout <= 1_000);
+      return pending;
+    },
+  } as unknown as Client;
+  const stop = startClaimMaintenance(client, short, { onStop: (error) => reasons.push(error.code) });
+  try {
+    mock.timers.tick(1_000);
+    await flush();
+    assert.equal(calls, 1);
+    assert.equal(signal?.aborted, false);
+    mock.timers.tick(1_000);
+    await flush();
+    assert.equal(signal?.aborted, true);
+    assert.deepEqual(reasons, ['CLAIM_EXPIRED']);
+    finish({
+      structuredContent: { ok: true, data: { ...short, expires_at: new Date(now + 600_000).toISOString() } },
+    });
+    await flush();
+    mock.timers.tick(120_000);
+    await flush();
+    assert.equal(calls, 1);
+  } finally {
+    stop();
+    mock.timers.reset();
+  }
+});
+
+for (const expiration of ['invalid-date', new Date(0).toISOString()])
+  it(`does not start requests for an invalid or expired initial lease: ${expiration}`, async () => {
+    const reasons: string[] = [];
+    let calls = 0;
+    const client = {
+      async callTool() {
+        calls++;
+      },
+    } as unknown as Client;
+    const stop = startClaimMaintenance(
+      client,
+      { ...claim, expires_at: expiration },
+      { onStop: (error) => reasons.push(error.code) },
+    );
+    stop();
+    assert.equal(calls, 0);
+    assert.deepEqual(reasons, [expiration === 'invalid-date' ? 'INVALID_INPUT' : 'CLAIM_EXPIRED']);
+  });
+
+for (const data of [undefined, { ...claim, expires_at: 'invalid-date' }, { ...claim, token: 'other-owner' }])
+  it('stops after a malformed or wrong-owner heartbeat without polling or retrying', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    let calls = 0;
+    const reasons: string[] = [];
+    const client = {
+      async callTool() {
+        calls++;
+        return { structuredContent: { ok: true, data } };
+      },
+    } as unknown as Client;
+    const stop = startClaimMaintenance(client, claim, { onStop: (error) => reasons.push(error.code) });
+    try {
+      mock.timers.tick(120_000);
+      await flush();
+      mock.timers.tick(120_000);
+      await flush();
+      assert.equal(calls, 1);
+      assert.deepEqual(reasons, ['INVALID_RESPONSE']);
+    } finally {
+      stop();
+      mock.timers.reset();
+    }
+  });
 
 it('heartbeats independently while catch-up awaits a page and cancels its continuation', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });

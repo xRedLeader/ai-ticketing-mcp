@@ -1,4 +1,5 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { lstat, open, readFile, readdir, type FileHandle } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
@@ -252,6 +253,411 @@ function validEvent(value: any): value is Event {
     value.message_seq > 0 &&
     ['sent', 'failed'].includes(value.outcome)
   );
+}
+
+export interface ProfileDiagnosticGroup {
+  transport: ProfileMessageReport['transport'];
+  profile: ProfileMessageReport['profile'];
+  method: string;
+  operation: string | null;
+  response_kind: 'result' | 'rpc_error' | 'tool_error';
+  verified_matched_sent_pairs: number;
+}
+export interface ProfileDiagnostics {
+  included: boolean;
+  build: string;
+  reasons: string[];
+  run_id_sha256: string | null;
+  snapshot_sha256: string | null;
+  records: number;
+  bytes: number;
+  verified_matched_sent_pairs: number;
+  omissions: Record<string, number>;
+  groups: ProfileDiagnosticGroup[];
+}
+class DiagnosticFailure extends Error {}
+const diagnosticBounds = {
+  manifest_bytes: 256 * 1024,
+  capture_bytes: 512 * 1024 * 1024,
+  record_bytes: 32 * 1024 * 1024,
+  records: 1_000_000,
+  correlations: 250_000,
+};
+function diagnosticFail(reason: string): never {
+  throw new DiagnosticFailure(reason);
+}
+
+async function openDiagnosticFile(path: string) {
+  const stat = await lstat(path, { bigint: true });
+  if (!stat.isFile()) diagnosticFail('invalid_capture_file');
+  const file = await open(
+    path,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (!opened.isFile() || opened.ino !== stat.ino) diagnosticFail('capture_changed_during_scan');
+    return file;
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+export async function readProfileManifest(directory: string) {
+  const file = await openDiagnosticFile(join(directory, 'run.json'));
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > diagnosticBounds.manifest_bytes)
+      diagnosticFail('invalid_capture_manifest');
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const read = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!read.bytesRead) diagnosticFail('capture_changed_during_scan');
+      offset += read.bytesRead;
+    }
+    if (!isUtf8(bytes)) diagnosticFail('invalid_capture_manifest');
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+async function diagnosticManifest(directory: string) {
+  const bytes = await readProfileManifest(directory);
+  let meta: any;
+  try {
+    meta = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    diagnosticFail('invalid_capture_manifest');
+  }
+  const timestamp = (value: any) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+  if (
+    !object(meta) ||
+    meta.v !== 1 ||
+    !['open', 'error'].includes(meta.status) ||
+    typeof meta.run_id !== 'string' ||
+    !meta.run_id ||
+    !integer(meta.last_sequence) ||
+    !timestamp(meta.started_at) ||
+    (meta.ended_at !== undefined &&
+      (!timestamp(meta.ended_at) || Date.parse(meta.ended_at) < Date.parse(meta.started_at))) ||
+    !object(meta.limits) ||
+    !['max_file_bytes', 'max_files', 'max_queue_bytes'].every(
+      (name) => integer(meta.limits[name]) && meta.limits[name] > 0,
+    ) ||
+    !object(meta.counters) ||
+    !counterNames.every((name) => integer(meta.counters[name])) ||
+    !Array.isArray(meta.gaps) ||
+    !integer(meta.gap_ranges_omitted) ||
+    !Array.isArray(meta.segments)
+  )
+    diagnosticFail('invalid_capture_manifest');
+  if (meta.gaps.length || meta.gap_ranges_omitted || meta.counters.profile_records_dropped)
+    diagnosticFail('recorded_gaps');
+  if (
+    meta.counters.profile_records_evicted ||
+    meta.counters.profile_bytes_evicted ||
+    meta.counters.profile_segments_evicted
+  )
+    diagnosticFail('evicted_capture');
+  const codes = meta.error_codes ?? [];
+  if (
+    !Array.isArray(codes) ||
+    (meta.status === 'open'
+      ? codes.length !== 0 || meta.counters.profile_capture_errors !== 0
+      : codes.length !== 1 || codes[0] !== 'TRANSPORT_ERROR' || meta.counters.profile_capture_errors < 1)
+  )
+    diagnosticFail('unsupported_capture_error');
+  if (meta.segments.length > 128 || meta.segments.length > meta.limits.max_files)
+    diagnosticFail('diagnostic_limit_exceeded');
+  let records = 0,
+    retainedBytes = 0;
+  const names = new Set<string>();
+  for (const segment of meta.segments) {
+    if (
+      !object(segment) ||
+      typeof segment.file !== 'string' ||
+      !/^events-\d{6,}\.jsonl$/.test(segment.file) ||
+      names.has(segment.file) ||
+      !integer(segment.bytes) ||
+      !segment.bytes ||
+      segment.bytes > meta.limits.max_file_bytes ||
+      !integer(segment.records) ||
+      !segment.records ||
+      segment.first_seq !== records + 1 ||
+      segment.last_seq !== records + segment.records
+    )
+      diagnosticFail('invalid_segment_manifest');
+    names.add(segment.file);
+    records += segment.records;
+    retainedBytes += segment.bytes;
+    if (records > diagnosticBounds.records || retainedBytes > diagnosticBounds.capture_bytes)
+      diagnosticFail('diagnostic_limit_exceeded');
+  }
+  const c = meta.counters;
+  if (
+    records !== meta.last_sequence ||
+    records !== c.profile_records_seen ||
+    records !== c.profile_records_written ||
+    retainedBytes !== c.profile_bytes_written ||
+    c.profile_queue_bytes !== 0 ||
+    c.profile_messages_seen !== c.profile_messages_written ||
+    c.profile_messages_written > records
+  )
+    diagnosticFail('capture_counter_mismatch');
+  return { meta, bytes, records, retainedBytes };
+}
+
+async function diagnosticPrefix(file: FileHandle, bytes: number, line?: (bytes: Buffer) => void) {
+  const digest = createHash('sha256'),
+    parts: Buffer[] = [];
+  let offset = 0,
+    length = 0;
+  while (offset < bytes) {
+    const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, bytes - offset));
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+    if (!bytesRead) diagnosticFail('capture_changed_during_scan');
+    const chunk = buffer.subarray(0, bytesRead);
+    offset += bytesRead;
+    digest.update(chunk);
+    if (!line) continue;
+    let start = 0;
+    for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
+      parts.push(chunk.subarray(start, end));
+      length += end - start;
+      if (length > diagnosticBounds.record_bytes) diagnosticFail('diagnostic_limit_exceeded');
+      line(Buffer.concat(parts, length));
+      parts.length = 0;
+      length = 0;
+      start = end + 1;
+    }
+    if (start < chunk.length) {
+      parts.push(chunk.subarray(start));
+      length += chunk.length - start;
+      if (length > diagnosticBounds.record_bytes) diagnosticFail('diagnostic_limit_exceeded');
+    }
+  }
+  if (length) diagnosticFail('unterminated_segment');
+  return digest.digest('hex');
+}
+
+/** Count-only, bounded point-in-time diagnostics; never promotion or billing evidence. */
+export async function diagnoseProfile(directory: string): Promise<ProfileDiagnostics> {
+  const result: ProfileDiagnostics = {
+    included: false,
+    build: 'unknown',
+    reasons: [],
+    run_id_sha256: null,
+    snapshot_sha256: null,
+    records: 0,
+    bytes: 0,
+    verified_matched_sent_pairs: 0,
+    omissions: {},
+    groups: [],
+  };
+  const files: { file: FileHandle; name: string; bytes: number; digest: string }[] = [];
+  try {
+    const snapshot = await diagnosticManifest(directory);
+    result.run_id_sha256 = sha256(snapshot.meta.run_id);
+    result.build =
+      typeof snapshot.meta.build === 'string' && /^[0-9a-f]{7,64}$/.test(snapshot.meta.build)
+        ? snapshot.meta.build
+        : 'unknown';
+    type Outgoing = { connection: string; monotonic: number; sends: number; outcome?: string };
+    type Request = {
+      group: ProfileDiagnosticGroup;
+      origin: Direction;
+      monotonic: number;
+      response?: Outgoing;
+    };
+    const correlations = new Map<string, { request: Request; answered: boolean }>();
+    const outgoing = new Map<number, Outgoing>(),
+      requests: Request[] = [];
+    let sequence = 0,
+      messages = 0;
+    const digest = createHash('sha256').update(sha256(snapshot.bytes));
+    for (const segment of snapshot.meta.segments) {
+      const file = await openDiagnosticFile(join(directory, segment.file));
+      const item = { file, name: segment.file as string, bytes: segment.bytes as number, digest: '' };
+      files.push(item);
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size < segment.bytes) diagnosticFail('capture_changed_during_scan');
+      const before = sequence;
+      item.digest = await diagnosticPrefix(file, segment.bytes, (bytes) => {
+        if (!isUtf8(bytes)) diagnosticFail('invalid_segment_utf8');
+        let event: Event;
+        try {
+          event = JSON.parse(bytes.toString('utf8'));
+        } catch {
+          diagnosticFail('malformed_records');
+        }
+        if (!validEvent(event)) diagnosticFail('malformed_records');
+        if (event.seq !== ++sequence) diagnosticFail('invalid_record_sequences');
+        const connection = sha256(event.connection_id);
+        if (event.type === 'send_result') {
+          const sent = outgoing.get(event.message_seq!);
+          if (
+            !sent ||
+            sent.connection !== connection ||
+            event.seq <= event.message_seq! ||
+            event.monotonic_ms < sent.monotonic
+          )
+            diagnosticFail('invalid_send_result');
+          if (++sent.sends > 1) diagnosticFail('ambiguous_sends');
+          sent.outcome = event.outcome;
+          return;
+        }
+        messages++;
+        let rpc: any;
+        try {
+          rpc = JSON.parse(event.payload!);
+        } catch {
+          diagnosticFail('malformed_messages');
+        }
+        if (!object(rpc) || rpc.jsonrpc !== '2.0') diagnosticFail('malformed_messages');
+        const request =
+          typeof rpc.method === 'string' && !Object.hasOwn(rpc, 'result') && !Object.hasOwn(rpc, 'error');
+        const response =
+          !Object.hasOwn(rpc, 'method') &&
+          Object.hasOwn(rpc, 'id') &&
+          (id(rpc.id) || rpc.id === null) &&
+          Object.hasOwn(rpc, 'result') !== Object.hasOwn(rpc, 'error');
+        if ((!request && !response) || (request && Object.hasOwn(rpc, 'id') && !id(rpc.id)))
+          diagnosticFail('malformed_messages');
+        let sent: Outgoing | undefined;
+        if (event.direction === 'outgoing') {
+          sent = { connection, monotonic: event.monotonic_ms, sends: 0 };
+          outgoing.set(event.seq, sent);
+          if (outgoing.size > diagnosticBounds.correlations) diagnosticFail('diagnostic_limit_exceeded');
+        }
+        if (request && Object.hasOwn(rpc, 'id')) {
+          const key = sha256(JSON.stringify([connection, event.direction, typeof rpc.id, rpc.id]));
+          if (correlations.has(key) && !correlations.get(key)!.answered) diagnosticFail('ambiguous_calls');
+          const call: Request = {
+            origin: event.direction!,
+            monotonic: event.monotonic_ms,
+            group: {
+              transport: event.transport as 'stdio' | 'http',
+              profile: ['worker', 'executor', 'planner', 'reviewer', 'researcher', 'full'].includes(
+                event.profile!,
+              )
+                ? (event.profile as ProfileMessageReport['profile'])
+                : 'other',
+              method: route(rpc.method),
+              operation: rpc.method === 'tools/call' ? operation(rpc.params?.name) : null,
+              response_kind: 'result',
+              verified_matched_sent_pairs: 0,
+            },
+          };
+          correlations.set(key, { request: call, answered: false });
+          requests.push(call);
+          if (
+            correlations.size > diagnosticBounds.correlations ||
+            requests.length > diagnosticBounds.correlations
+          )
+            diagnosticFail('diagnostic_limit_exceeded');
+        } else if (response) {
+          const key = sha256(JSON.stringify([connection, opposite(event.direction!), typeof rpc.id, rpc.id]));
+          const pending = correlations.get(key);
+          if (!pending) return;
+          if (pending.answered) diagnosticFail('ambiguous_calls');
+          pending.answered = true;
+          const call = pending.request;
+          if (
+            event.monotonic_ms < call.monotonic ||
+            event.transport !== call.group.transport ||
+            (['worker', 'executor', 'planner', 'reviewer', 'researcher', 'full'].includes(event.profile!)
+              ? event.profile
+              : 'other') !== call.group.profile
+          )
+            diagnosticFail('invalid_response_pair');
+          call.group.response_kind = Object.hasOwn(rpc, 'error')
+            ? 'rpc_error'
+            : call.group.method === 'tools/call' &&
+                (rpc.result?.isError === true || rpc.result?.structuredContent?.ok === false)
+              ? 'tool_error'
+              : 'result';
+          if (call.origin === 'incoming') call.response = sent;
+        }
+      });
+      if (sequence - before !== segment.records) diagnosticFail('segment_metadata_mismatch');
+      digest.update(segment.file).update(item.digest);
+    }
+    if (sequence !== snapshot.records || messages !== snapshot.meta.counters.profile_messages_written)
+      diagnosticFail('capture_counter_mismatch');
+    // The recorder may append while we scan; only the manifest-declared prefix is evidence.
+    for (const item of files) {
+      if ((await diagnosticPrefix(item.file, item.bytes)) !== item.digest)
+        diagnosticFail('capture_changed_during_scan');
+      const current = await openDiagnosticFile(join(directory, item.name));
+      try {
+        const [oldStat, newStat] = await Promise.all([
+          item.file.stat({ bigint: true }),
+          current.stat({ bigint: true }),
+        ]);
+        if (
+          !newStat.isFile() ||
+          newStat.ino !== oldStat.ino ||
+          newStat.dev !== oldStat.dev ||
+          newStat.size < BigInt(item.bytes)
+        )
+          diagnosticFail('capture_changed_during_scan');
+      } finally {
+        await current.close();
+      }
+    }
+    const latest = await diagnosticManifest(directory);
+    if (
+      latest.meta.run_id !== snapshot.meta.run_id ||
+      latest.meta.started_at !== snapshot.meta.started_at ||
+      latest.meta.build !== snapshot.meta.build ||
+      stable(latest.meta.limits) !== stable(snapshot.meta.limits) ||
+      (snapshot.meta.status === 'error' && latest.meta.status !== 'error') ||
+      latest.meta.counters.profile_capture_errors < snapshot.meta.counters.profile_capture_errors ||
+      latest.records < snapshot.records ||
+      snapshot.meta.segments.some((segment: any, index: number) => {
+        const current = latest.meta.segments[index];
+        return (
+          !current ||
+          current.file !== segment.file ||
+          current.first_seq !== segment.first_seq ||
+          current.bytes < segment.bytes ||
+          current.records < segment.records
+        );
+      })
+    )
+      diagnosticFail('capture_changed_during_scan');
+    const groups = new Map<string, ProfileDiagnosticGroup>();
+    for (const call of requests) {
+      if (call.origin !== 'incoming') continue;
+      if (!call.response || call.response.sends !== 1 || call.response.outcome !== 'sent') {
+        const reason = !call.response
+          ? 'unanswered_requests'
+          : !call.response.sends
+            ? 'pending_sends'
+            : 'failed_sends';
+        result.omissions[reason] = (result.omissions[reason] ?? 0) + 1;
+        continue;
+      }
+      const key = JSON.stringify(call.group),
+        group = groups.get(key) ?? { ...call.group };
+      group.verified_matched_sent_pairs++;
+      groups.set(key, group);
+      result.verified_matched_sent_pairs++;
+    }
+    result.included = true;
+    result.records = snapshot.records;
+    result.bytes = snapshot.retainedBytes;
+    result.snapshot_sha256 = digest.digest('hex');
+    result.groups = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, group]) => group);
+  } catch (error) {
+    result.reasons = [error instanceof DiagnosticFailure ? error.message : 'unreadable_capture'];
+  } finally {
+    await Promise.all(files.map(({ file }) => file.close()));
+  }
+  return result;
 }
 
 /** Reads only the selected recording directory. Output contains no captured content or identifiers. */
