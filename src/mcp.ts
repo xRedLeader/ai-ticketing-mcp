@@ -226,7 +226,13 @@ export function createMcpServer(
             return success({
               name,
               description: descriptions[operation],
-              inputSchema: { type: 'object', ...z.toJSONSchema(schema, { io: 'input' }) },
+              inputSchema: {
+                type: 'object',
+                ...z.toJSONSchema(
+                  view === 'executor' ? (compactInputSchemas.get(operation) ?? schema) : schema,
+                  { io: 'input' },
+                ),
+              },
             });
           const parsed = schema.safeParse(args);
           ensure(parsed.success, 'INVALID_INPUT', 'Arguments do not match the tool schema.', {

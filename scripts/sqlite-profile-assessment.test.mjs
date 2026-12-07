@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createSqliteAdapters } from '../dist/adapters/sqlite.js';
+import { PostgresSearch, PostgresStorage } from '../dist/adapters/postgres.js';
 import { DomainError } from '../dist/contracts.js';
 import { createHttpServer } from '../dist/http.js';
 import { analyzeProfile } from '../dist/profile-report.js';
@@ -13,10 +16,14 @@ import { rollupProfiles } from '../dist/profile-rollup.js';
 import { createProfileRecorder } from '../dist/profiling.js';
 import { fixture } from '../dist/testing/contracts.js';
 import { countReferenceTokens } from '../dist/tokens.js';
+import { measureCatalog } from './profile-catalog-transport.mjs';
+
+// Use only to replay this probe against the release before these features shipped.
+const legacy = process.env.PROFILE_ASSESSMENT_LEGACY === '1';
 
 // Opt-in assessment. Each run keeps its own synthetic database and captures for inspection.
 async function serve(f, directory, work) {
-  const profiler = await createProfileRecorder({ directory });
+  const profiler = await createProfileRecorder({ directory, build: process.env.PROFILE_ASSESSMENT_BUILD });
   const bearer = 'Bearer ' + randomUUID();
   const server = createHttpServer(f.app, {
     publicUrl: 'http://127.0.0.1',
@@ -43,7 +50,7 @@ async function serve(f, directory, work) {
         await client.close();
       }
     };
-    await work({ connect, url, bearer });
+    await work({ connect, url, bearer, profiler });
   } finally {
     if (server.listening) {
       const closed = once(server, 'close');
@@ -63,17 +70,34 @@ async function call(client, name, args, expectedError) {
   assert.equal(envelope.error?.code, expectedError);
   assert.equal(result.content.length, 1);
   assert.deepEqual(JSON.parse(result.content[0].text), envelope);
-  return { data: envelope.data, tokens: countReferenceTokens(result.content[0].text) };
+  return { data: envelope.data, error: envelope.error, tokens: countReferenceTokens(result.content[0].text) };
 }
 
-test('assess production profiling findings on the compiled SQLite MCP', async (t) => {
+test('assess production profiling findings on the compiled MCP', async (t) => {
   const local = resolve('.local');
   await mkdir(local, { recursive: true });
   const root = await mkdtemp(join(local, 'sqlite-profile-assessment-'));
-  t.diagnostic('Local SQLite deployment and measurements: ' + root);
-  const adapters = createSqliteAdapters(join(root, 'ticketing.sqlite'));
+  t.diagnostic('Isolated deployment and measurements: ' + root);
+  const pgUrl = process.env.PROFILE_ASSESSMENT_POSTGRES_URL;
+  if (pgUrl)
+    assert.equal(
+      new URL(pgUrl).pathname,
+      '/ticketing_profile_canary',
+      'Use a fresh dedicated canary database.',
+    );
+  const storage = pgUrl ? new PostgresStorage(pgUrl) : undefined;
+  const adapters = storage
+    ? { storage, search: new PostgresSearch(storage.pool) }
+    : createSqliteAdapters(join(root, 'ticketing.sqlite'));
   const measurements = {};
   try {
+    if (storage)
+      assert.equal(
+        (await storage.pool.query("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = 'public'"))
+          .rows[0].n,
+        0,
+        'Refusing a nonempty database',
+      );
     await adapters.storage.migrate();
     const f = await fixture(adapters);
     const project = { project_id: f.project.id };
@@ -101,7 +125,7 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
         const directory = join(root, mode);
         const checkpoint = join(directory, 'checkpoint.sqlite');
         let live;
-        const run = await serve(f, directory, async ({ connect, url, bearer }) => {
+        const run = await serve(f, directory, async ({ connect, url, bearer, profiler }) => {
           await connect(async (client) => {
             const read = () => call(client, 'ticket_get', ticket);
             const before = await read();
@@ -122,6 +146,15 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
             assert.deepEqual(await read(), before);
             assert.equal(before.data.ticket.id, ticket.ticket_id);
           });
+          // The offline reader promises only records committed in the published manifest.
+          const written = profiler.metrics.profile_records_seen;
+          const until = Date.now() + 5_000;
+          for (;;) {
+            const published = JSON.parse(await readFile(join(profiler.runDirectory, 'run.json'), 'utf8'));
+            if (published.counters.profile_records_written === written) break;
+            assert.ok(Date.now() < until, 'Capture writer did not publish the fixture requests');
+            await delay(10);
+          }
           live = await rollupProfiles(directory, checkpoint);
         });
         const report = await analyzeProfile(run);
@@ -146,6 +179,10 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
         const countReads = (result) =>
           result.groups.filter((g) => g.operation === 'ticket_get').reduce((sum, g) => sum + g.matched, 0);
         const counted = countReads(rollup);
+        const diagnostics = (result) =>
+          result.diagnostics?.groups
+            .filter((g) => g.operation === 'ticket_get')
+            .reduce((sum, g) => sum + g.verified_matched_sent_pairs, 0) ?? 0;
         if (mode === 'clean') {
           assert.equal(report.complete, true);
           assert.equal(counted, 2);
@@ -159,9 +196,15 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
           live_rollup_reads_counted: countReads(live),
           rollup_reads_counted: counted,
           omitted_after_close: reads.length - counted,
+          live_verified_diagnostic_reads: diagnostics(live),
+          closed_verified_diagnostic_reads: diagnostics(rollup),
           manifest_status: manifest.status,
           error_codes: manifest.error_codes ?? [],
         };
+        if (!legacy) {
+          assert.equal(diagnostics(live), 2);
+          assert.equal(diagnostics(rollup), mode === 'clean' ? 0 : 2);
+        }
       }
       measurements.rollup = trials;
     });
@@ -203,14 +246,39 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
       measurements.discovery = trials;
     });
 
-    await serve(f, join(root, 'workflows'), async ({ connect }) =>
+    const workflows = await serve(f, join(root, 'workflows'), async ({ connect, url, bearer }) =>
       connect(async (client) => {
+        measurements.discovery.transfer = await measureCatalog(url, bearer);
+        if (!legacy)
+          assert.ok(
+            measurements.discovery.transfer.negotiated_bytes < measurements.discovery.transfer.identity_bytes,
+          );
         await t.test('a retained context shrinks the repeat and invalidates after an edit', async () => {
           const read = (extra = {}) => call(client, 'ticket_context', { ...ticket, ...extra });
           const first = await read();
           assert.equal(first.data.ticket.id, ticket.ticket_id);
           assert.equal(first.data.criteria[0].text, 'The measurement is recorded.');
           assert.deepEqual(await read(), first);
+          const packet = legacy
+            ? null
+            : (await import('ai-ticketing-mcp/client')).createContextManifest(client);
+          const retainedRead = async () => {
+            if (packet) {
+              const result = await packet.context(ticket, 'execution');
+              assert.ok(result.complete);
+              return result.context;
+            }
+            const result = await client.callTool({
+              name: 'ticket_context',
+              arguments: ticket,
+              _meta: { 'ticketing/context-manifest': true },
+            });
+            assert.equal(result.structuredContent.ok, true);
+            return result.structuredContent.data;
+          };
+          const held = await retainedRead();
+          assert.deepEqual(await retainedRead(), held);
+          assert.equal(held.ticket.id, first.data.ticket.id);
           const condition = { if_none_match: first.data.fingerprint };
           const warm = await read(condition);
           assert.equal(warm.data.not_modified, true);
@@ -230,6 +298,7 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
           assert.equal(refreshed.data.ticket.title, 'Updated measurement');
           assert.notEqual(refreshed.data.fingerprint, first.data.fingerprint);
           assert.deepEqual(refreshed, await read());
+          assert.equal((await retainedRead()).ticket.title, refreshed.data.ticket.title);
           measurements.context = {
             full_result_tokens: first.tokens,
             unchanged_result_tokens: warm.tokens,
@@ -254,17 +323,30 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
           assert.deepEqual(desired, [...narrow.data.tickets, ...narrowTail.data.tickets]);
           assert.deepEqual(desired.map((r) => r.id).sort(), [...readyIds].sort());
           assert.ok(narrow.tokens + narrowTail.tokens < broad.tokens + tail.tokens);
+          const queueOptions = { status: 'ready', ...(legacy ? {} : { view: 'queue' }) };
+          const queue = [await list(queueOptions), await list({ ...queueOptions, offset: 10 })];
+          const identity = ({ id, key, status, revision, requirements_revision }) => ({
+            id,
+            key,
+            status,
+            revision,
+            requirements_revision,
+          });
+          const queueRows = queue.flatMap((page) => page.data.tickets);
+          assert.deepEqual(queueRows.map(identity), desired.map(identity));
+          if (!legacy) assert.deepEqual(queueRows, desired.map(identity));
           measurements.list = {
             matching_tickets: desired.length,
             broad_rows: all.length,
             broad_result_tokens: broad.tokens + tail.tokens,
             filtered_result_tokens: narrow.tokens + narrowTail.tokens,
+            shipped_queue_result_tokens: queue.reduce((sum, page) => sum + page.tokens, 0),
           };
         });
 
         await t.test(
           'check expiry, timely renewal and recovery through the same MCP operations',
-          async () => {
+          async (leaseTest) => {
             const mutate = (name, args, code) =>
               call(client, name, { ...project, ...args, idempotency_key: randomUUID() }, code);
             const claim = async (id) => (await mutate('work_claim', { ticket_id: id })).data;
@@ -296,7 +378,11 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
               { ...handle(skipped), progress: 'Expired attempt.' },
               'CLAIM_EXPIRED',
             );
-            await mutate('ticket_submit', submission(skipped, skipped.ticket.revision), 'CLAIM_EXPIRED');
+            const refusal = await mutate(
+              'ticket_submit',
+              submission(skipped, skipped.ticket.revision),
+              'CLAIM_EXPIRED',
+            );
             const state = (await call(client, 'ticket_get', { ...project, ticket_id: skipped.ticket.id }))
               .data;
             assert.equal(state.ticket.revision, skipped.ticket.revision);
@@ -314,7 +400,46 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
                 .status,
               'in_review',
             );
+            // Resume maintenance with 30 seconds left. Advance only the fixture clock and timers.
+            const almostExpired = await claim(readyIds[3]);
+            const originalDeadline = Date.parse(almostExpired.claim.expires_at);
+            const start = originalDeadline - 30_000;
+            f.clock.now = new Date(start);
+            const { startClaimMaintenance } = legacy
+              ? await import(pathToFileURL(resolve(process.env.PROFILE_ASSESSMENT_LEGACY_CLIENT_FILE)).href)
+              : await import('ai-ticketing-mcp/client');
+            let renewalCall;
+            const endpoint = {
+              callTool(...args) {
+                const response = client.callTool(...args);
+                if (args[0].name === 'work_heartbeat') renewalCall = response;
+                return response;
+              },
+            };
+            leaseTest.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+            const stop = startClaimMaintenance(endpoint, almostExpired.claim);
+            let renewedBeforeExpiry = false;
+            try {
+              f.clock.now = new Date(start + 15_001);
+              leaseTest.mock.timers.tick(15_001);
+              if (renewalCall) {
+                const reply = (await renewalCall).structuredContent;
+                renewedBeforeExpiry = reply.ok && Date.parse(reply.data.expires_at) > originalDeadline;
+              }
+            } finally {
+              stop();
+              leaseTest.mock.timers.reset();
+            }
+            assert.equal(renewedBeforeExpiry, !legacy);
+            const recovery = refusal.error.details.recovery;
+            if (!legacy)
+              assert.deepEqual(
+                [recovery.read, recovery.reclaim, recovery.compare],
+                ['ticket_context', 'work_claim', 'requirements_revision'],
+              );
             measurements.leases = {
+              recovery: recovery ?? null,
+              resumed_with_30s_remaining_renewed_before_expiry: renewedBeforeExpiry,
               expired_heartbeat_checkpoint_submit_rejected: true,
               renewed_submission: 'in_review',
               reclaimed_submission: 'in_review',
@@ -323,11 +448,46 @@ test('assess production profiling findings on the compiled SQLite MCP', async (t
         );
       }),
     );
+    const retainedResponses = [];
+    await analyzeProfile(workflows, {
+      observe(_call, request, response) {
+        if (
+          request?.params?._meta?.['ticketing/context-manifest'] &&
+          request.params.name === 'ticket_context'
+        ) {
+          const result = response.result;
+          retainedResponses.push({
+            not_modified: result.structuredContent.data.not_modified,
+            tokens: countReferenceTokens(result.content[0].text),
+          });
+        }
+      },
+    });
+    assert.deepEqual(
+      retainedResponses.map((r) => r.not_modified),
+      [false, !legacy, false],
+    );
+    measurements.context.client_repeat_result_tokens = retainedResponses[1].tokens;
     assert.equal(
       Object.keys(measurements).length,
       5,
       'Only publish a measurement file when every comparison passed.',
     );
+    measurements.provenance = {
+      release: process.env.PROFILE_ASSESSMENT_BUILD ?? null,
+      backend: pgUrl ? 'postgres' : 'sqlite',
+      node: process.version,
+      sdk: JSON.parse(
+        await readFile(
+          new URL('../package.json', import.meta.resolve('@modelcontextprotocol/client')),
+          'utf8',
+        ),
+      ).version,
+      harness_sha256: createHash('sha256')
+        .update(await readFile(new URL(import.meta.url)))
+        .digest('hex'),
+      client_mode: legacy ? 'baseline' : 'candidate',
+    };
     await writeFile(join(root, 'measurements.json'), JSON.stringify(measurements, null, 2) + '\n', {
       flag: 'wx',
     });
