@@ -52,7 +52,9 @@ Change polling runs independently so a slow or paginated poll cannot delay renew
 }
 ```
 
-Research claims name `spike_claim` as their reclaim operation. Read fresh `ticket_context` and all required follow-ups, reclaim with a new idempotency key, and compare the returned current requirements with the work you intended to save. Reconcile any differences before creating a new mutation with the new claim token and current expected revision where required. Use a new mutation idempotency key; preserve the old key only while resolving an ambiguous response to that exact old request. Reclaiming can fail when another worker owns the ticket, its status changed, or its requirements no longer admit the work; stop and report that result.
+Research claims name `spike_claim` as their reclaim operation. New research receipts include `work_kind: "research"`, which the SDK uses even when it detects expiration locally. For a research receipt from an older server, pass `{ ...claim, work_kind: "research" }` to the helper. Use a `worker` or `full` maintenance connection for research as well.
+
+Read fresh `ticket_context` and all required follow-ups, reclaim with a new idempotency key, and compare the returned current requirements with the work you intended to save. Reconcile any differences before creating a new mutation with the new claim token and current expected revision where required. Use a new mutation idempotency key; preserve the old key only while resolving an ambiguous response to that exact old request. Reclaiming can fail when another worker owns the ticket, its status changed, or its requirements no longer admit the work; stop and report that result.
 
 Raw MCP hosts must implement the same returned-expiration scheduling, bounded identical-request retries and recovery sequence. These helpers renew leases and read state; they do not grant ownership, change authorization, or reconcile model work automatically.
 

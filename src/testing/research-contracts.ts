@@ -223,6 +223,7 @@ export function registerResearchContractTests(name: string, factory: () => Promi
     );
     f.clock.now = new Date(f.clock.now.getTime() + 2000);
     const claimed = await researcher.call('spike_claim', { spike_id: scheduled.id });
+    assert.equal(claimed.claim.work_kind, 'research');
     const anchor = (await f.get(scheduled.id)).budget.first_claimed_at;
     assert.equal(anchor, f.clock.now.toISOString());
     await researcher.call('ticket_checkpoint', {
@@ -292,6 +293,30 @@ export function registerResearchContractTests(name: string, factory: () => Promi
     await f.restart();
     assert.deepEqual((await f.get(spike.id)).spike.evidence, ['tests:document-reuse']);
     await assert.rejects(f.complete(spike.id, claimed.claim.token), hasCode('INVALID_STATE'));
+  });
+
+  it(`${name} research: expired leases identify how to recover before completing findings`, async (t) => {
+    const f = await setup(t);
+    const spike = await f.schedule({ time_budget_ms: 1_200_000 });
+    const { ticket, claim } = await f.claim(spike.id);
+    f.clock.now = new Date(Date.parse(claim.expires_at) + 1);
+    await assert.rejects(f.complete(spike.id, claim.token), {
+      code: 'CLAIM_EXPIRED',
+      details: {
+        project_id: f.project.id,
+        ticket_id: spike.id,
+        requirements_revision: ticket.requirements_revision,
+        recovery: {
+          read: 'ticket_context',
+          reclaim: 'spike_claim',
+          compare: 'requirements_revision',
+          retry: 'new_mutation_with_fresh_claim_token_expected_revision_and_idempotency_key',
+        },
+      },
+    });
+    const renewed = await f.claim(spike.id);
+    assert.notEqual(renewed.claim.token, claim.token);
+    assert.equal((await f.complete(spike.id, renewed.claim.token)).recommendation, 'promote');
   });
 
   it(`${name} research: failed claim packing cannot start or consume the research timebox`, async (t) => {

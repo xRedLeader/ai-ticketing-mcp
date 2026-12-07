@@ -6,7 +6,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 const compress = promisify(gzip);
 
 // An explicit gzip preference overrides a wildcard. Invalid qualities decline the coding.
-export function acceptsCatalogGzip(value: string | undefined) {
+export function catalogEncodings(value: string | undefined) {
   const qualities = new Map<string, number>();
   for (const entry of (value ?? '').toLowerCase().split(',')) {
     const [coding, ...parameters] = entry.trim().split(/\s*;\s*/);
@@ -14,8 +14,13 @@ export function acceptsCatalogGzip(value: string | undefined) {
     const q = /^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(parameters.join(';'));
     qualities.set(coding, parameters.length ? Number(q?.[1] ?? 0) : 1);
   }
-  const quality = qualities.get('gzip') ?? qualities.get('*') ?? 0;
-  return quality > 0 && quality >= (qualities.get('identity') ?? 0);
+  const wildcard = qualities.get('*');
+  const identity = qualities.get('identity');
+  const gzip = qualities.get('gzip') ?? wildcard ?? 0;
+  return {
+    identity: identity === undefined ? wildcard !== 0 : identity > 0,
+    gzip: gzip > 0 && gzip >= (identity ?? 0),
+  };
 }
 
 export class CatalogHttpTransport extends WebStandardStreamableHTTPServerTransport {
@@ -25,6 +30,7 @@ export class CatalogHttpTransport extends WebStandardStreamableHTTPServerTranspo
     parsedBody: unknown,
     resource: URL,
     signal: AbortSignal,
+    requireGzip: boolean,
   ) {
     const headers = new Headers();
     for (let i = 0; i < req.rawHeaders.length; i += 2)
@@ -37,9 +43,11 @@ export class CatalogHttpTransport extends WebStandardStreamableHTTPServerTranspo
     const body = Buffer.from(await response.arrayBuffer());
     let output: Uint8Array = body;
     if (
-      response.ok &&
-      resultHeaders.get('content-type')?.includes('application/json') &&
-      body.length >= 1024
+      requireGzip
+        ? body.length > 0
+        : response.ok &&
+          resultHeaders.get('content-type')?.includes('application/json') &&
+          body.length >= 1024
     ) {
       output = await compress(body);
       resultHeaders.set('Content-Encoding', 'gzip');

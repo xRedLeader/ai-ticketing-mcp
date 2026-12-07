@@ -44,8 +44,13 @@ export function createContextManifest(client: Client) {
   let transport = client.transport;
   let instructions = client.getInstructions();
   let sessionId = transport?.sessionId;
+  let generation = 0;
   // shortcut: entries live until forget() or reconnect; add eviction for long-lived clients.
   const retained = new Map<string, string>();
+  const forget = () => {
+    generation++;
+    retained.clear();
+  };
   const connection = () => {
     ensure(client.transport, 'DISCONNECTED', 'Connect the SDK client before reading context.');
     if (
@@ -53,7 +58,7 @@ export function createContextManifest(client: Client) {
       instructions !== client.getInstructions() ||
       sessionId !== client.transport.sessionId
     ) {
-      retained.clear();
+      forget();
       transport = client.transport;
       instructions = client.getInstructions();
       sessionId = transport?.sessionId;
@@ -87,11 +92,10 @@ export function createContextManifest(client: Client) {
     return envelope.data;
   };
   return {
-    forget() {
-      retained.clear();
-    },
+    forget,
     async context(input: Arguments, purpose: 'execution' | 'review'): Promise<ContextPacket> {
       const connected = connection();
+      const readGeneration = generation;
       const { if_none_match: _ignored, ...args } = schemas.ticket_context.parse(input);
       const key = serializeSuccessEnvelope({ operation: 'ticket_context', args, purpose });
       const saved = retained.get(key);
@@ -230,16 +234,19 @@ export function createContextManifest(client: Client) {
             'Requirements or authorization changed while recovering context. Read again.',
           );
         }
-        if (packet.complete) retained.set(key, serializeSuccessEnvelope(packet));
-        else retained.delete(key);
+        if (readGeneration === generation) {
+          if (packet.complete) retained.set(key, serializeSuccessEnvelope(packet));
+          else retained.delete(key);
+        }
         return packet;
       } catch (error) {
-        retained.clear();
+        if (readGeneration === generation) forget();
         throw error;
       }
     },
     async artifact(input: Arguments): Promise<ArtifactResult[]> {
       const connected = connection();
+      const readGeneration = generation;
       const args = schemas.artifact_read.parse(input);
       const key = serializeSuccessEnvelope({ operation: 'artifact_read', args });
       const saved = retained.get(key);
@@ -250,7 +257,7 @@ export function createContextManifest(client: Client) {
           connected();
           if (current.status === 'available' && artifactVersion(current) === artifactVersion(previous[0]!))
             return previous;
-          retained.delete(key);
+          if (readGeneration === generation) retained.delete(key);
         }
         const pages: ArtifactResult[] = [];
         let offset = args.offset;
@@ -302,10 +309,10 @@ export function createContextManifest(client: Client) {
         const bytes = Buffer.concat(pages.map((page) => Buffer.from(page.range.data, 'base64')));
         if (args.offset === 0 && bytes.length === pages[0]!.size_bytes)
           ensure(hash(bytes) === pages[0]!.sha256, 'INVALID_RESPONSE', 'Artifact capture hash changed.');
-        retained.set(key, serializeSuccessEnvelope(pages));
+        if (readGeneration === generation) retained.set(key, serializeSuccessEnvelope(pages));
         return pages;
       } catch (error) {
-        retained.clear();
+        if (readGeneration === generation) forget();
         throw error;
       }
     },

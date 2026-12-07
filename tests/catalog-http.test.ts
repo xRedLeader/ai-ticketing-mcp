@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { once } from 'node:events';
-import { acceptsCatalogGzip } from '../src/catalog-http.js';
+import { catalogEncodings } from '../src/catalog-http.js';
 import { createHttpServer } from '../src/http.js';
 import type { Application } from '../src/application.js';
 
 it('negotiates catalog gzip only for an acceptable content coding', () => {
   for (const value of ['gzip', 'br, GZIP', '*;q=0.5', 'gzip;q=0.7, identity;q=0.5'])
-    assert.equal(acceptsCatalogGzip(value), true, value);
+    assert.equal(catalogEncodings(value).gzip, true, value);
   for (const value of [undefined, '', 'br', 'gzip;q=0, *;q=1', 'gzip;q=0.2, identity;q=1', 'gzip;q=oops'])
-    assert.equal(acceptsCatalogGzip(value), false, value);
+    assert.equal(catalogEncodings(value).gzip, false, value);
 });
 
 it('keeps catalog schemas identical across encodings and leaves other responses alone', async () => {
@@ -58,6 +58,25 @@ it('keeps catalog schemas identical across encodings and leaves other responses 
     assert.equal(denied.status, 406);
     assert.equal(denied.headers.get('content-encoding'), null);
     await denied.arrayBuffer();
+
+    for (const encoding of ['br, identity;q=0', '*;q=0', 'gzip;q=0, identity;q=0']) {
+      const refused = await post('', encoding, 'tools/list');
+      assert.equal(refused.status, 406, encoding);
+      assert.match(refused.headers.get('vary') ?? '', /Accept-Encoding/i);
+      assert.equal(await refused.text(), '');
+    }
+    const gzipOnly = await post('', '*;q=0, gzip', 'tools/list');
+    assert.equal(gzipOnly.status, 200);
+    assert.equal(gzipOnly.headers.get('content-encoding'), 'gzip');
+    await gzipOnly.arrayBuffer();
+    const gzipOnlyError = await post('', 'gzip, identity;q=0', 'tools/list', {}, 'application/json');
+    assert.equal(gzipOnlyError.status, 406);
+    assert.equal(gzipOnlyError.headers.get('content-encoding'), 'gzip');
+    await gzipOnlyError.json();
+    const identityOnly = await post('', '*;q=0, identity', 'tools/list');
+    assert.equal(identityOnly.status, 200);
+    assert.equal(identityOnly.headers.get('content-encoding'), null);
+    await identityOnly.arrayBuffer();
   } finally {
     const closed = once(server, 'close');
     server.close();

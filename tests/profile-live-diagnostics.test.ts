@@ -312,6 +312,9 @@ it('rejects corrupt events, ambiguous RPC correlation and invalid send receipts'
     ['invalid_response_pair', [request(1), response(2, 1, undefined, { profile: 'executor' }), sent(3, 2)]],
     ['invalid_record_sequences', [request(1), response(1, 1), sent(3, 1)]],
     ['malformed_messages', [message(1, 'incoming', { jsonrpc: '2.0', id: 1, method: 'ping', result: {} })]],
+    ['malformed_messages', [request(1), response(2, 1, { error: null }), sent(3, 2)]],
+    ['malformed_messages', [request(1), response(2, 1, { error: { code: -32603 } }), sent(3, 2)]],
+    ['malformed_messages', [request(1), response(2, 1, { result: 42 }), sent(3, 2)]],
     ['malformed_records', [{ ...request(1), v: 2 }]],
   ];
   for (const [reason, records] of cases)
@@ -327,6 +330,24 @@ it('rejects corrupt events, ambiguous RPC correlation and invalid send receipts'
     await writeFile(events, bytes);
     assert.deepEqual((await diagnoseProfile(directory)).reasons, ['invalid_segment_utf8']);
   });
+});
+
+it('keeps valid errors without a known request ID out of verified pair counts', async () => {
+  const error = { code: -32700, message: 'Parse error' };
+  await capture(
+    [
+      ...pair,
+      message(4, 'outgoing', { jsonrpc: '2.0', id: null, error }),
+      sent(5, 4),
+      message(6, 'outgoing', { jsonrpc: '2.0', error }),
+      sent(7, 6),
+    ],
+    async ({ directory }) => {
+      const report = await diagnoseProfile(directory);
+      assert.equal(report.included, true);
+      assert.equal(report.verified_matched_sent_pairs, 1);
+    },
+  );
 });
 
 it('correlates reused IDs, typed IDs, and connections without exposing identifiers', async () => {

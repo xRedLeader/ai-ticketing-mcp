@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
+import { isJSONRPCResponse } from '@modelcontextprotocol/server';
 import { countReferenceTokens } from './tokens.js';
 import { schemas, readOperations } from './schemas.js';
 import { reviewOutcomeMetadata, type ReviewOutcome } from './review-outcomes.js';
@@ -521,9 +522,9 @@ export async function diagnoseProfile(directory: string): Promise<ProfileDiagnos
           typeof rpc.method === 'string' && !Object.hasOwn(rpc, 'result') && !Object.hasOwn(rpc, 'error');
         const response =
           !Object.hasOwn(rpc, 'method') &&
-          Object.hasOwn(rpc, 'id') &&
-          (id(rpc.id) || rpc.id === null) &&
-          Object.hasOwn(rpc, 'result') !== Object.hasOwn(rpc, 'error');
+          Object.hasOwn(rpc, 'result') !== Object.hasOwn(rpc, 'error') &&
+          // The SDK models errors with an unknown request ID as omitting it.
+          isJSONRPCResponse(rpc.id === null ? { ...rpc, id: undefined } : rpc);
         if ((!request && !response) || (request && Object.hasOwn(rpc, 'id') && !id(rpc.id)))
           diagnosticFail('malformed_messages');
         let sent: Outgoing | undefined;

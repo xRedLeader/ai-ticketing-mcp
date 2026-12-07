@@ -454,6 +454,19 @@ for (const expiration of ['invalid-date', new Date(0).toISOString()])
     assert.deepEqual(reasons, [expiration === 'invalid-date' ? 'INVALID_INPUT' : 'CLAIM_EXPIRED']);
   });
 
+it('uses research recovery guidance when the last known lease expires locally', () => {
+  const reasons: unknown[] = [];
+  const stop = startClaimMaintenance(
+    {} as Client,
+    { ...claim, work_kind: 'research', expires_at: new Date(0).toISOString() },
+    { onStop: (error) => reasons.push(error.details.steps) },
+  );
+  stop();
+  assert.deepEqual(reasons, [
+    ['ticket_context', 'spike_claim', 'compare_requirements', 'retry_with_new_claim_and_idempotency_key'],
+  ]);
+});
+
 for (const data of [undefined, { ...claim, expires_at: 'invalid-date' }, { ...claim, token: 'other-owner' }])
   it('stops after a malformed or wrong-owner heartbeat without polling or retrying', async () => {
     mock.timers.enable({ apis: ['setTimeout'] });
