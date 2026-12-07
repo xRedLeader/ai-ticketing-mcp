@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { createContextManifest } from '../examples/context-manifest.js';
+import { createContextManifest } from '../src/client.js';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createApplication } from '../src/application.js';
 import { createHttpServer } from '../src/http.js';
@@ -475,6 +475,33 @@ it('delivers exact retained context and all required pages after an authorized c
   const reviewed = await manifest.context(f.input, 'review');
   assert.equal(f.calls[reviewer]!.arguments.if_none_match, undefined);
   assert.notEqual(reviewed.context.fingerprint, warm.context.fingerprint);
+});
+
+it('discards retained packets when a session changes on the same SDK transport or an artifact request loses the session', async (t) => {
+  const f = await setup(t);
+  const client = await f.connect();
+  let sessionId = 'first-session';
+  Object.defineProperty(client.transport, 'sessionId', { get: () => sessionId });
+  const manifest = createContextManifest(client);
+  const first = await manifest.context(f.input, 'execution');
+  await manifest.context(f.input, 'execution');
+  assert.equal(f.calls.at(-1)!.arguments.if_none_match, first.context.fingerprint);
+  sessionId = 'replacement-session';
+  const replaced = f.calls.length;
+  assert.deepEqual(await manifest.context(f.input, 'execution'), first);
+  assert.equal(f.calls[replaced]!.arguments.if_none_match, undefined);
+  assert.ok(f.calls.length - replaced > 1, 'Session loss recovers all required bodies.');
+
+  const callTool = client.callTool.bind(client);
+  client.callTool = async (request, ...rest) => {
+    if (request.name === 'artifact_read') throw new Error('MCP session lost');
+    return callTool(request, ...rest);
+  };
+  await assert.rejects(manifest.artifact(f.artifactInput), /MCP session lost/);
+  client.callTool = callTool;
+  const recovered = f.calls.length;
+  assert.deepEqual(await manifest.context(f.input, 'execution'), first);
+  assert.equal(f.calls[recovered]!.arguments.if_none_match, undefined);
 });
 
 for (const change of ['bearer', 'transient_bearer', 'profile', 'role', 'requirements'] as const)
