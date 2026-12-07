@@ -3,7 +3,15 @@ import { readFile, readdir } from 'node:fs/promises';
 import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { analyzeProfile, type ProfileCallReport, type ProfileReport } from './profile-report.js';
+import {
+  analyzeProfile,
+  diagnoseProfile,
+  readProfileManifest,
+  type ProfileCallReport,
+  type ProfileReport,
+  type ProfileDiagnostics,
+  type ProfileDiagnosticGroup,
+} from './profile-report.js';
 import { readOperations, type Operation } from './schemas.js';
 import { workflowRevisionSha256 } from './workflow-identity.js';
 
@@ -303,6 +311,18 @@ export async function rollupProfiles(root: string, checkpoint: string) {
   };
   const pending = new Map<string, { directory: string; digest: string; counters: any; build: string }>();
   const conflicts = new Set<string>();
+  const diagnostics = {
+    runs: { scanned: 0, included: 0, excluded: 0, duplicate_copies: 0, conflicting_copies: 0 },
+    reasons: {} as Record<string, number>,
+    omissions: {} as Record<string, number>,
+    totals: { verified_matched_sent_pairs: 0 },
+    groups: [] as (ProfileDiagnosticGroup & { build: string })[],
+  };
+  const diagnosticRuns = new Map<
+    string,
+    { report: ProfileDiagnostics; build: string; copies: number; conflict: boolean }
+  >();
+  const rejectedDiagnosticIds = new Set<string>();
   try {
     db.exec(
       'PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS profile_runs_v3 (id TEXT PRIMARY KEY, digest TEXT NOT NULL, summary TEXT NOT NULL)',
@@ -315,7 +335,7 @@ export async function rollupProfiles(root: string, checkpoint: string) {
       if (!entry.isDirectory() || !entry.name.startsWith('run-')) continue;
       const directory = join(root, entry.name);
       try {
-        const manifest = await readFile(join(directory, 'run.json'));
+        const manifest = await readProfileManifest(directory);
         const meta = JSON.parse(manifest.toString('utf8'));
         if (
           meta?.v !== 1 ||
@@ -327,6 +347,26 @@ export async function rollupProfiles(root: string, checkpoint: string) {
           runs[meta.status as 'open' | 'error']++;
           runs.dropped_records += count(meta.counters?.profile_records_dropped);
           runs.evicted_records += count(meta.counters?.profile_records_evicted);
+          diagnostics.runs.scanned++;
+          const report = await diagnoseProfile(directory);
+          if (!report.included) {
+            rejectedDiagnosticIds.add(hash(meta.run_id));
+            diagnostics.runs.excluded++;
+            for (const reason of report.reasons)
+              diagnostics.reasons[reason] = (diagnostics.reasons[reason] ?? 0) + 1;
+          } else {
+            const previous = diagnosticRuns.get(report.run_id_sha256!);
+            if (previous) {
+              previous.copies++;
+              previous.conflict ||= previous.report.snapshot_sha256 !== report.snapshot_sha256;
+            } else
+              diagnosticRuns.set(report.run_id_sha256!, {
+                report,
+                build: report.build,
+                copies: 1,
+                conflict: false,
+              });
+          }
           continue;
         }
         const id = hash(meta.run_id);
@@ -356,7 +396,7 @@ export async function rollupProfiles(root: string, checkpoint: string) {
         if (saved) summary = JSON.parse(saved.summary as string) as RunSummary;
         else {
           summary = await summarizeRun(item.directory, item.build);
-          const manifest = await readFile(join(item.directory, 'run.json'));
+          const manifest = await readProfileManifest(item.directory);
           if (item.digest !== (await digestRun(item.directory, manifest)))
             throw new Error('Capture changed during scan.');
           store.run(id, item.digest, JSON.stringify(summary));
@@ -381,11 +421,38 @@ export async function rollupProfiles(root: string, checkpoint: string) {
       for (const row of summary.groups) mergeGroup(groups, row);
       for (const [revision, row] of Object.entries(summary.revisions)) addRevision(revisions, revision, row);
     }
+    const diagnosticGroups = new Map<string, ProfileDiagnosticGroup & { build: string }>();
+    for (const { report, build, copies, conflict } of diagnosticRuns.values()) {
+      if (conflict || rejectedDiagnosticIds.has(report.run_id_sha256!)) {
+        diagnostics.runs.excluded += copies;
+        diagnostics.runs.conflicting_copies++;
+        diagnostics.reasons.conflicting_copies = (diagnostics.reasons.conflicting_copies ?? 0) + copies;
+        continue;
+      }
+      diagnostics.runs.included++;
+      diagnostics.runs.duplicate_copies += copies - 1;
+      diagnostics.totals.verified_matched_sent_pairs += report.verified_matched_sent_pairs;
+      for (const [reason, value] of Object.entries(report.omissions))
+        diagnostics.omissions[reason] = (diagnostics.omissions[reason] ?? 0) + value;
+      for (const row of report.groups) {
+        const { verified_matched_sent_pairs: pairs, ...dimensions } = row;
+        const key = JSON.stringify([build, dimensions]);
+        const group = diagnosticGroups.get(key) ?? { build, ...dimensions, verified_matched_sent_pairs: 0 };
+        group.verified_matched_sent_pairs += pairs;
+        diagnosticGroups.set(key, group);
+      }
+    }
+    diagnostics.reasons = Object.fromEntries(Object.entries(diagnostics.reasons).sort());
+    diagnostics.omissions = Object.fromEntries(Object.entries(diagnostics.omissions).sort());
+    diagnostics.groups = [...diagnosticGroups.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, row]) => row);
     return {
       v: 1,
       runs,
       reasons: Object.fromEntries(Object.entries(reasons).sort()),
       totals,
+      diagnostics,
       revisions: Object.fromEntries(Object.entries(revisions).sort()),
       groups: [...groups.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
