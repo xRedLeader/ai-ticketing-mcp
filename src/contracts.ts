@@ -275,6 +275,7 @@ export interface Claim {
   actor_id: string;
   token: string;
   expires_at: string;
+  work_kind?: Ticket['work_kind'];
   execution?: ClientSelection;
 }
 export interface ClaimHandoff {

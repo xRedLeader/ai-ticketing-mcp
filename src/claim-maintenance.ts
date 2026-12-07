@@ -11,6 +11,7 @@ export interface ClaimMaintenanceOptions {
 export function startClaimMaintenance(client: Client, claim: Claim, options: ClaimMaintenanceOptions = {}) {
   let stopped = false;
   let expiresAt = Date.parse(claim.expires_at);
+  let reclaimOperation = claim.work_kind === 'research' ? 'spike_claim' : 'work_claim';
   let cursor = 0;
   let heartbeat: Record<string, unknown> | undefined;
   let attempts = 0;
@@ -19,16 +20,11 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   let polling = false;
   const controller = new AbortController();
-  const recovery = {
+  const recovery = (reclaim = reclaimOperation) => ({
     project_id: claim.project_id,
     ticket_id: claim.ticket_id,
-    steps: [
-      'ticket_context',
-      'work_claim',
-      'compare_requirements',
-      'retry_with_new_claim_and_idempotency_key',
-    ],
-  };
+    steps: ['ticket_context', reclaim, 'compare_requirements', 'retry_with_new_claim_and_idempotency_key'],
+  });
   const stop = (reason?: DomainError) => {
     if (stopped) return;
     stopped = true;
@@ -43,7 +39,7 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
       new DomainError(
         'CLAIM_EXPIRED',
         'Refresh ticket_context, reclaim, compare requirements, then retry a new mutation.',
-        recovery,
+        recovery(),
       ),
     );
   const live = () => {
@@ -57,13 +53,18 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
   const failed = (envelope: any) => {
     if (envelope?.ok === true && envelope.data && typeof envelope.data === 'object') return false;
     if (envelope?.ok === false && envelope.error?.code === 'INTERNAL_ERROR') return true;
+    const details = envelope?.error?.details;
+    const reclaim = details?.recovery?.reclaim;
     stop(
       new DomainError(
         typeof envelope?.error?.code === 'string' ? envelope.error.code : 'INVALID_RESPONSE',
         typeof envelope?.error?.message === 'string'
           ? envelope.error.message
           : 'Malformed claim maintenance response.',
-        { ...envelope?.error?.details, ...recovery },
+        {
+          ...details,
+          ...recovery(reclaim === 'spike_claim' || reclaim === 'work_claim' ? reclaim : undefined),
+        },
       ),
     );
     return true;
@@ -88,7 +89,9 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
         (envelope.data.has_more !== undefined && typeof envelope.data.has_more !== 'boolean') ||
         (envelope.data.has_more && next === cursor)
       ) {
-        stop(new DomainError('INVALID_RESPONSE', 'Change cursor is malformed or did not advance.', recovery));
+        stop(
+          new DomainError('INVALID_RESPONSE', 'Change cursor is malformed or did not advance.', recovery()),
+        );
         return;
       }
       if (
@@ -97,7 +100,7 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
           (event: any) => !event || typeof event.type !== 'string' || typeof event.entity_id !== 'string',
         )
       ) {
-        stop(new DomainError('INVALID_RESPONSE', 'Malformed change events.', recovery));
+        stop(new DomainError('INVALID_RESPONSE', 'Malformed change events.', recovery()));
         return;
       }
       if (
@@ -123,7 +126,7 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
           typeof state.data.ticket.status !== 'string' ||
           (state.data.claim !== null && (!state.data.claim || typeof state.data.claim.expired !== 'boolean'))
         ) {
-          stop(new DomainError('INVALID_RESPONSE', 'Malformed ownership response.', recovery));
+          stop(new DomainError('INVALID_RESPONSE', 'Malformed ownership response.', recovery()));
           return;
         }
         if (
@@ -136,7 +139,7 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
             new DomainError(
               'CLAIM_EXPIRED',
               'Claim ownership ended. Refresh ticket_context before continuing.',
-              recovery,
+              recovery(),
             ),
           );
       }
@@ -174,10 +177,13 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
         renewed.token !== claim.token ||
         !Number.isFinite(Date.parse(renewed.expires_at))
       ) {
-        stop(new DomainError('INVALID_RESPONSE', 'Heartbeat identity or expiration is malformed.', recovery));
+        stop(
+          new DomainError('INVALID_RESPONSE', 'Heartbeat identity or expiration is malformed.', recovery()),
+        );
         return;
       }
       expiresAt = Date.parse(renewed.expires_at);
+      if (renewed.work_kind === 'research') reclaimOperation = 'spike_claim';
       if (!live()) return;
       deadline();
       heartbeat = undefined;
@@ -195,7 +201,7 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
             new DomainError(
               'MAINTENANCE_RETRY_EXHAUSTED',
               'Heartbeat remains unacknowledged after three attempts. Refresh current ownership before continuing.',
-              recovery,
+              recovery(),
             ),
           );
         else
@@ -209,7 +215,7 @@ export function startClaimMaintenance(client: Client, claim: Claim, options: Cla
     }
   };
   if (!resultSchemas.work_heartbeat.safeParse(claim).success || !Number.isFinite(expiresAt))
-    stop(new DomainError('INVALID_INPUT', 'Claim identity or expiration is malformed.', recovery));
+    stop(new DomainError('INVALID_INPUT', 'Claim identity or expiration is malformed.', recovery()));
   else if (live()) {
     deadline();
     heartbeatTimer = setTimeout(tick, Math.min(120_000, (expiresAt - Date.now()) / 2));

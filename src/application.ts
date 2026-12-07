@@ -1289,6 +1289,7 @@ export class Application {
       claim.expires_at > this.timestamp(),
       'CLAIM_EXPIRED',
       'Research or delivery ownership expired before dispatch.',
+      this.claimRecovery(ticket),
     );
     return { execution: claim.execution, ticket, actor, project };
   }
@@ -1372,6 +1373,7 @@ export class Application {
         (await this.liveClaim(tx, current.ticket, current.actor, token)).expires_at > this.timestamp(),
         'CLAIM_EXPIRED',
         'Ownership expired before branch dispatch.',
+        this.claimRecovery(current.ticket),
       );
       return { execution: current.execution, join };
     };
@@ -1558,23 +1560,26 @@ export class Application {
       return true;
     });
   }
+  private claimRecovery(ticket: Ticket) {
+    return {
+      project_id: ticket.project_id,
+      ticket_id: ticket.id,
+      requirements_revision: ticket.requirements_revision,
+      recovery: {
+        read: 'ticket_context',
+        reclaim: ticket.work_kind === 'research' ? 'spike_claim' : 'work_claim',
+        compare: 'requirements_revision',
+        retry: 'new_mutation_with_fresh_claim_token_expected_revision_and_idempotency_key',
+      },
+    };
+  }
   private async liveClaim(tx: Reader, ticket: Ticket, actor: Actor, token: string) {
     const claim = await tx.get('claims', ticket.id);
     ensure(
       claim && claim.actor_id === actor.id && claim.token === token && claim.expires_at > this.timestamp(),
       'CLAIM_EXPIRED',
       'Claim is absent, expired, or owned by another worker. Read ticket_context, reclaim, compare current requirements with your work, then retry a new mutation with the fresh claim token, expected revision and idempotency key.',
-      {
-        project_id: ticket.project_id,
-        ticket_id: ticket.id,
-        requirements_revision: ticket.requirements_revision,
-        recovery: {
-          read: 'ticket_context',
-          reclaim: ticket.work_kind === 'research' ? 'spike_claim' : 'work_claim',
-          compare: 'requirements_revision',
-          retry: 'new_mutation_with_fresh_claim_token_expected_revision_and_idempotency_key',
-        },
-      },
+      this.claimRecovery(ticket),
     );
     return claim;
   }
@@ -3812,6 +3817,7 @@ export class Application {
               (claim.expires_at > this.timestamp() || spikeBudget(spike, this.timestamp()).exhausted),
             'CLAIM_EXPIRED',
             'Only the current research owner can record its result.',
+            this.claimRecovery(ticket),
           );
           ensure(ticket.status === 'in_progress', 'INVALID_STATE', 'Claim research before completing it.');
           Object.assign(spike, {
@@ -4448,7 +4454,7 @@ export class Application {
           });
           const receipt = this.result('work_claim', {
             ticket,
-            claim,
+            claim: research ? { ...claim, work_kind: 'research' } : claim,
             ...(handoff ? { handoff } : {}),
           }) as Record<string, unknown>;
           if (!claimInput.include_context) return { ...receipt, context_omitted: 'requested' };
@@ -4760,7 +4766,7 @@ export class Application {
         claim.expires_at = new Date(this.now().getTime() + LEASE_MS).toISOString();
         await tx.put('claims', claim);
         // No audit event: heartbeats are frequent liveness signals, not state changes.
-        return claim;
+        return ticket.work_kind === 'research' ? { ...claim, work_kind: 'research' } : claim;
       }
       case 'work_release': {
         await this.liveClaim(tx, ticket, actor, input.claim_token);

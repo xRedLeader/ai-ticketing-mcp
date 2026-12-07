@@ -135,6 +135,7 @@ const claim = z.object({
   actor_id: id,
   token: id,
   expires_at: timestamp,
+  work_kind: z.enum(['delivery', 'research']).optional(),
   execution: clientSelectionSchema.optional(),
 });
 const evidence = z.object({

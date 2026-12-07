@@ -504,6 +504,40 @@ it('discards retained packets when a session changes on the same SDK transport o
   assert.equal(f.calls[recovered]!.arguments.if_none_match, undefined);
 });
 
+it('does not retain context or artifact reads started before forget', async (t) => {
+  const f = await setup(t);
+  const client = await f.connect();
+  const manifest = createContextManifest(client);
+  const callTool = client.callTool.bind(client);
+  for (const [read, isCold] of [
+    [
+      () => manifest.context(f.input, 'execution'),
+      (args: Record<string, unknown>) => args.if_none_match === undefined,
+    ],
+    [
+      () => manifest.artifact(f.artifactInput),
+      (args: Record<string, unknown>) => args.length === f.artifactInput.length,
+    ],
+  ] as const) {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    client.callTool = async (request, ...rest) => {
+      client.callTool = callTool;
+      started.resolve();
+      await release.promise;
+      return callTool(request, ...rest);
+    };
+    const pending = read();
+    await started.promise;
+    manifest.forget();
+    release.resolve();
+    const first = await pending;
+    const next = f.calls.length;
+    assert.deepEqual(await read(), first);
+    assert.ok(isCold(f.calls[next]!.arguments));
+  }
+});
+
 it('returns actionable expired-mutation recovery and accepts a reconciled mutation only with a new live claim', async (t) => {
   const f = await setup(t);
   const client = await f.connect(undefined, 'worker');

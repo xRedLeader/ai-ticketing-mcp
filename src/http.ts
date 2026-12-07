@@ -10,7 +10,7 @@ import type { Application } from './application.js';
 import { parseMcpProfile } from './profiles.js';
 import type { ProfileRecorder } from './profiling.js';
 import type { TimingRecorder } from './server-timing.js';
-import { acceptsCatalogGzip, CatalogHttpTransport } from './catalog-http.js';
+import { catalogEncodings, CatalogHttpTransport } from './catalog-http.js';
 
 export interface HttpConfig {
   publicUrl: string;
@@ -191,19 +191,25 @@ export function createHttpServer(app: Application, config: HttpConfig) {
       const parsed = await body(req);
       if (res.destroyed) return;
       const disconnect = new AbortController();
+      const catalog =
+        parsed && typeof parsed === 'object' && 'method' in parsed && parsed.method === 'tools/list';
+      const encodings = catalog ? catalogEncodings(req.headers['accept-encoding']) : undefined;
+      if (encodings) {
+        res.setHeader('Vary', 'Accept-Encoding');
+        if (!encodings.gzip && !encodings.identity) {
+          res.writeHead(406).end();
+          return;
+        }
+      }
       const mcp = createMcpServer(app, principal, profile, {
         signal: disconnect.signal,
         beginRunWait: () => beginRunWait(principal.actorId),
         onDemand: profiles.length === 0,
       });
-      const catalog =
-        parsed && typeof parsed === 'object' && 'method' in parsed && parsed.method === 'tools/list';
-      if (catalog) res.setHeader('Vary', 'Accept-Encoding');
       const options = { sessionIdGenerator: undefined, enableJsonResponse: true };
-      const transport =
-        catalog && acceptsCatalogGzip(req.headers['accept-encoding'])
-          ? new CatalogHttpTransport(options)
-          : new NodeStreamableHTTPServerTransport(options);
+      const transport = encodings?.gzip
+        ? new CatalogHttpTransport(options)
+        : new NodeStreamableHTTPServerTransport(options);
       res.once('close', () => {
         disconnect.abort();
         void mcp.close().catch(() => {});
@@ -216,7 +222,7 @@ export function createHttpServer(app: Application, config: HttpConfig) {
         }) ?? transport;
       await mcp.connect(config.timing?.wrapTransport(profiled, 'http', profile) ?? profiled);
       if (transport instanceof CatalogHttpTransport)
-        await transport.respond(req, res, parsed, requestUrl, disconnect.signal);
+        await transport.respond(req, res, parsed, requestUrl, disconnect.signal, !encodings?.identity);
       else await transport.handleRequest(req, res, parsed);
     } catch (error) {
       if (res.destroyed) return;
