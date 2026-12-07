@@ -14,8 +14,10 @@ const artifactReadWithoutReview = schemas.artifact_read.omit({ ticket_id: true }
 const operationSchema = (operation: Operation, profile: McpProfile) =>
   operation === 'artifact_read' && profile !== 'reviewer' ? artifactReadWithoutReview : schemas[operation];
 // The default MCP dialect is JSON Schema 2020-12. Keep all constraints and omit its repeated URL.
-const compactWorkerSchemas = new Map(
-  profileOperations.worker.map((op) => [op, schemas[op].meta({ $schema: undefined })] as const),
+const compactInputSchemas = new Map(
+  [...new Set([...profileOperations.worker, ...profileOperations.executor])].map(
+    (op) => [op, operationSchema(op, 'executor').meta({ $schema: undefined })] as const,
+  ),
 );
 
 export interface Principal {
@@ -172,7 +174,8 @@ export function createMcpServer(
           operation === 'project_list' && !guideFile && !http?.onDemand
             ? descriptions[operation] + ' Includes profile switching guidance.'
             : descriptions[operation],
-        inputSchema: http?.onDemand ? (compactWorkerSchemas.get(operation) ?? schema) : schema,
+        inputSchema:
+          http?.onDemand || profile === 'executor' ? (compactInputSchemas.get(operation) ?? schema) : schema,
         outputSchema: toolOutputSchema(operation, !!guideFile),
         annotations: {
           readOnlyHint: readOperations.has(operation),
