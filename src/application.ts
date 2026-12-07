@@ -1563,7 +1563,18 @@ export class Application {
     ensure(
       claim && claim.actor_id === actor.id && claim.token === token && claim.expires_at > this.timestamp(),
       'CLAIM_EXPIRED',
-      'Claim is absent, expired, or owned by another worker. Reclaim the ticket before writing progress.',
+      'Claim is absent, expired, or owned by another worker. Read ticket_context, reclaim, compare current requirements with your work, then retry a new mutation with the fresh claim token, expected revision and idempotency key.',
+      {
+        project_id: ticket.project_id,
+        ticket_id: ticket.id,
+        requirements_revision: ticket.requirements_revision,
+        recovery: {
+          read: 'ticket_context',
+          reclaim: ticket.work_kind === 'research' ? 'spike_claim' : 'work_claim',
+          compare: 'requirements_revision',
+          retry: 'new_mutation_with_fresh_claim_token_expected_revision_and_idempotency_key',
+        },
+      },
     );
     return claim;
   }

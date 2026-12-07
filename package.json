@@ -34,7 +34,8 @@
     "README.md",
     "LICENSE",
     "NOTICE",
-    "docs/client-context-manifest.md"
+    "docs/client-context-manifest.md",
+    "docs/client-claim-maintenance.md"
   ],
   "scripts": {
     "build": "tsc",
