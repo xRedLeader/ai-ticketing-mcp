@@ -11,13 +11,18 @@ import defaultWorkerGuide from './worker-advice.json' with { type: 'json' };
 import { timePhase } from './server-timing.js';
 
 const artifactReadWithoutReview = schemas.artifact_read.omit({ ticket_id: true });
+// These run tools appear in several catalogs. All profiles advertise the same default dialect.
+const runCatalogSchemas = new Map<Operation, z.ZodType>(
+  (['run_submit', 'run_get', 'run_wait', 'run_cancel'] as const).map((op) => [
+    op,
+    schemas[op].meta({ $schema: undefined }),
+  ]),
+);
 const operationSchema = (operation: Operation, profile: McpProfile) =>
   operation === 'artifact_read' && profile !== 'reviewer' ? artifactReadWithoutReview : schemas[operation];
 // The default MCP dialect is JSON Schema 2020-12. Keep all constraints and omit its repeated URL.
-const compactInputSchemas = new Map(
-  [...new Set([...profileOperations.worker, ...profileOperations.executor])].map(
-    (op) => [op, operationSchema(op, 'executor').meta({ $schema: undefined })] as const,
-  ),
+const compactWorkerSchemas = new Map(
+  profileOperations.worker.map((op) => [op, schemas[op].meta({ $schema: undefined })] as const),
 );
 
 export interface Principal {
@@ -175,7 +180,7 @@ export function createMcpServer(
             ? descriptions[operation] + ' Includes profile switching guidance.'
             : descriptions[operation],
         inputSchema:
-          http?.onDemand || profile === 'executor' ? (compactInputSchemas.get(operation) ?? schema) : schema,
+          (http?.onDemand ? compactWorkerSchemas.get(operation) : runCatalogSchemas.get(operation)) ?? schema,
         outputSchema: toolOutputSchema(operation, !!guideFile),
         annotations: {
           readOnlyHint: readOperations.has(operation),
@@ -228,10 +233,7 @@ export function createMcpServer(
               description: descriptions[operation],
               inputSchema: {
                 type: 'object',
-                ...z.toJSONSchema(
-                  view === 'executor' ? (compactInputSchemas.get(operation) ?? schema) : schema,
-                  { io: 'input' },
-                ),
+                ...z.toJSONSchema(runCatalogSchemas.get(operation) ?? schema, { io: 'input' }),
               },
             });
           const parsed = schema.safeParse(args);
