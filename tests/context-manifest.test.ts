@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createContextManifest } from '../src/client.js';
+import { schemas } from '../src/schemas.js';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createApplication } from '../src/application.js';
 import { createHttpServer } from '../src/http.js';
@@ -871,4 +872,90 @@ it('rejects mismatched checkpoint revisions and corrupt artifact pages without r
   const switched = f.calls.length;
   await manifest.context(f.input, 'review');
   assert.equal(f.calls[switched]!.arguments.if_none_match, undefined);
+});
+
+it('shares one byte budget across context and artifact reads and leaves evicted reads cold', async (t) => {
+  const f = await setup(t),
+    client = await f.connect();
+  const cold = createContextManifest(client, { maxRetainedBytes: 0 });
+  const args = { ...f.input };
+  const packet = await cold.context(args, 'execution'),
+    pages = await cold.artifact(f.artifactInput);
+  const weight = (parameters: unknown, payload: unknown) =>
+    Buffer.byteLength(serializeSuccessEnvelope(parameters)) +
+    Buffer.byteLength(serializeSuccessEnvelope(payload));
+  const both = [
+    weight(
+      { operation: 'ticket_context', args: schemas.ticket_context.parse(args), purpose: 'execution' },
+      packet,
+    ),
+    weight({ operation: 'artifact_read', args: schemas.artifact_read.parse(f.artifactInput) }, pages),
+  ];
+  const m = createContextManifest(client, { maxRetainedBytes: Math.max(...both) });
+  const context = () => m.context(args, 'execution'),
+    artifact = () => m.artifact(f.artifactInput);
+  for (const [use, other, field, warmValue, coldValue] of [
+    [context, artifact, 'if_none_match', packet.context.fingerprint, undefined],
+    [artifact, context, 'length', 0, f.artifactInput.length],
+  ] as const) {
+    m.forget();
+    const held = await use();
+    const real = client.callTool.bind(client);
+    const started = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    client.callTool = async (request, ...rest) => {
+      client.callTool = real;
+      assert.equal(request.arguments?.[field], warmValue);
+      started.resolve();
+      await release.promise;
+      return real(request, ...rest);
+    };
+    const pending = use();
+    await started.promise;
+    try {
+      await other();
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await pending, held);
+    const before = f.calls.length;
+    assert.deepEqual(await use(), held);
+    assert.equal(f.calls[before]!.arguments[field], coldValue);
+  }
+  for (const [read, field, value] of [
+    [() => cold.context(args, 'execution'), 'if_none_match', undefined],
+    [() => cold.artifact(f.artifactInput), 'length', f.artifactInput.length],
+  ] as const) {
+    const start = f.calls.length;
+    await read();
+    assert.equal(f.calls[start]!.arguments[field], value);
+  }
+});
+
+it('an earlier generation failure leaves a newly retained packet available for revalidation', async (t) => {
+  const f = await setup(t),
+    client = await f.connect();
+  const manifest = createContextManifest(client);
+  const actual = client.callTool.bind(client);
+  const started = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  client.callTool = async () => {
+    client.callTool = actual;
+    started.resolve();
+    await release.promise;
+    throw new Error('Old request failed');
+  };
+  const old = assert.rejects(manifest.context(f.input, 'execution'), /Old request failed/);
+  await started.promise;
+  manifest.forget();
+  let fresh;
+  try {
+    fresh = await manifest.context(f.input, 'execution');
+  } finally {
+    release.resolve();
+  }
+  await old;
+  const next = f.calls.length;
+  assert.deepEqual(await manifest.context(f.input, 'execution'), fresh);
+  assert.equal(f.calls[next]!.arguments.if_none_match, fresh.context.fingerprint);
 });
