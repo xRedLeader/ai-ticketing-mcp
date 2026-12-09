@@ -5,6 +5,7 @@ import { serializeSuccessEnvelope } from './envelope.js';
 import { artifactResultSchema, type ArtifactResult } from './execution-artifacts.js';
 import { resultSchemas } from './result-schemas.js';
 import { schemas } from './schemas.js';
+import { RetainedResponses } from './context-retention.js';
 
 type Arguments = Record<string, unknown>;
 interface Context extends Record<string, unknown> {
@@ -40,13 +41,15 @@ const artifactVersion = ({ range: _range, ...metadata }: ArtifactResult) =>
   serializeSuccessEnvelope(metadata);
 
 // One manifest belongs to one SDK client. Reconnecting or changing profiles discards all retained material.
-export function createContextManifest(client: Client) {
+export function createContextManifest(
+  client: Client,
+  { maxRetainedBytes = 4 * 1024 * 1024 }: { maxRetainedBytes?: number } = {},
+) {
   let transport = client.transport;
   let instructions = client.getInstructions();
   let sessionId = transport?.sessionId;
   let generation = 0;
-  // shortcut: entries live until forget() or reconnect; add eviction for long-lived clients.
-  const retained = new Map<string, string>();
+  const retained = new RetainedResponses(maxRetainedBytes);
   const forget = () => {
     generation++;
     retained.clear();
@@ -98,8 +101,8 @@ export function createContextManifest(client: Client) {
       const readGeneration = generation;
       const { if_none_match: _ignored, ...args } = schemas.ticket_context.parse(input);
       const key = serializeSuccessEnvelope({ operation: 'ticket_context', args, purpose });
-      const saved = retained.get(key);
-      const previous: ContextPacket | undefined = saved ? JSON.parse(saved).data : undefined;
+      const saved = retained.peek(key);
+      const previous: ContextPacket | undefined = saved ? JSON.parse(saved.text).data : undefined;
       try {
         const context = resultSchemas.ticket_context.parse(
           await call('ticket_context', {
@@ -122,6 +125,7 @@ export function createContextManifest(client: Client) {
             'MISSING_CONTEXT',
             'A conditional response requires the exact retained packet.',
           );
+          if (readGeneration === generation) retained.touch(key, saved);
           return previous;
         }
         const packet: ContextPacket = { context, retrieved: [], pending: [], complete: true };
@@ -235,7 +239,7 @@ export function createContextManifest(client: Client) {
           );
         }
         if (readGeneration === generation) {
-          if (packet.complete) retained.set(key, serializeSuccessEnvelope(packet));
+          if (packet.complete) retained.save(key, packet);
           else retained.delete(key);
         }
         return packet;
@@ -249,14 +253,16 @@ export function createContextManifest(client: Client) {
       const readGeneration = generation;
       const args = schemas.artifact_read.parse(input);
       const key = serializeSuccessEnvelope({ operation: 'artifact_read', args });
-      const saved = retained.get(key);
-      const previous: ArtifactResult[] | undefined = saved ? JSON.parse(saved).data : undefined;
+      const saved = retained.peek(key);
+      const previous: ArtifactResult[] | undefined = saved ? JSON.parse(saved.text).data : undefined;
       try {
         if (previous) {
           const current = artifactResultSchema.parse(await call('artifact_read', { ...args, length: 0 }));
           connected();
-          if (current.status === 'available' && artifactVersion(current) === artifactVersion(previous[0]!))
+          if (current.status === 'available' && artifactVersion(current) === artifactVersion(previous[0]!)) {
+            if (readGeneration === generation) retained.touch(key, saved);
             return previous;
+          }
           if (readGeneration === generation) retained.delete(key);
         }
         const pages: ArtifactResult[] = [];
@@ -309,7 +315,7 @@ export function createContextManifest(client: Client) {
         const bytes = Buffer.concat(pages.map((page) => Buffer.from(page.range.data, 'base64')));
         if (args.offset === 0 && bytes.length === pages[0]!.size_bytes)
           ensure(hash(bytes) === pages[0]!.sha256, 'INVALID_RESPONSE', 'Artifact capture hash changed.');
-        if (readGeneration === generation) retained.set(key, serializeSuccessEnvelope(pages));
+        if (readGeneration === generation) retained.save(key, pages);
         return pages;
       } catch (error) {
         if (readGeneration === generation) forget();
