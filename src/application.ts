@@ -70,6 +70,7 @@ import { serializeSuccessEnvelope } from './envelope.js';
 import { timePhase, type TimingRecorder } from './server-timing.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
 import { countReferenceTokens, queryExcerpt } from './tokens.js';
+import { TokenAccounting } from './token-metrics.js';
 import { CachedEmbeddings } from './query-embeddings.js';
 import {
   artifactIdentity,
@@ -112,6 +113,7 @@ export interface ApplicationOptions {
 }
 const LEASE_MS = 600_000;
 const SUBMISSION_HISTORY_BYTES = 1024 * 1024;
+const CHECKPOINT_HISTORY_BYTES = 256 * 1024;
 const resumeChangeTypes = ['ticket.updated', 'ticket.invalidated', 'ticket.transitioned', 'ticket.linked'];
 const artifactPinWriters = new Set<Operation>([
   'milestone_create',
@@ -174,7 +176,7 @@ export class Application {
   readonly embeddings?: CachedEmbeddings;
   private now: () => Date;
   private countTokens: (text: string) => number;
-  private referenceTokenMetrics: boolean;
+  private readonly tokenAccounting?: TokenAccounting;
   private readonly autoAssignProjects: ReadonlySet<string>;
   private readonly evidenceUploadRoot?: string;
   private readonly bindingReviewProjectId?: string;
@@ -195,6 +197,9 @@ export class Application {
     request_reference_tokens: 0,
     result_reference_tokens: 0,
     token_accounting_failures: 0,
+    token_accounting_dropped: 0,
+    token_accounting_pending: 0,
+    token_accounting_pending_bytes: 0,
   };
   constructor(options: ApplicationOptions) {
     this.evidenceUploadRoot = options.evidenceUploadRoot;
@@ -243,7 +248,6 @@ export class Application {
       : undefined;
     this.now = options.now ?? (() => new Date());
     this.countTokens = options.countReferenceTokens ?? countReferenceTokens;
-    this.referenceTokenMetrics = options.referenceTokenMetrics === true;
     if (options.executionArtifacts)
       this.executionArtifacts = new ExecutionArtifacts(
         options.executionArtifacts.directory,
@@ -267,21 +271,17 @@ export class Application {
         required_checks: Object.freeze([...options.github.required_checks]),
       });
     }
+    if (options.referenceTokenMetrics === true)
+      this.tokenAccounting = new TokenAccounting(this.metrics, options.countReferenceTokens);
+  }
+  prepareTokenAccounting() {
+    this.tokenAccounting?.warm();
   }
   recordReferenceTokens(kind: 'request' | 'result', text: string) {
-    if (!this.referenceTokenMetrics) return;
-    try {
-      const count = this.countTokens(text);
-      ensure(
-        Number.isSafeInteger(count) && count >= 0,
-        'INVALID_TOKEN_COUNT',
-        'Token counter returned an invalid count.',
-      );
-      const key = kind === 'request' ? 'request_reference_tokens' : 'result_reference_tokens';
-      this.metrics[key] = Math.min(Number.MAX_SAFE_INTEGER, this.metrics[key] + count);
-    } catch {
-      this.metrics.token_accounting_failures++;
-    }
+    this.tokenAccounting?.record(kind, text);
+  }
+  async closeTokenAccounting() {
+    await this.tokenAccounting?.close();
   }
   private responseTokens(data: unknown) {
     const count = this.countTokens(serializeSuccessEnvelope(data));
@@ -6230,12 +6230,23 @@ export class Application {
                 ],
               });
       const page = rows.slice(0, input.limit);
+      if (input.kind === 'checkpoints' && page.length > 1) {
+        // Leave room for the envelope and binding. An oversized note travels alone and intact.
+        let bytes = 256;
+        for (const [index, note] of page.entries()) {
+          bytes += Buffer.byteLength(JSON.stringify(note)) + 1;
+          if (index > 0 && bytes > CHECKPOINT_HISTORY_BYTES) {
+            page.length = index;
+            break;
+          }
+        }
+      }
       return {
         items:
           input.kind === 'executions'
             ? await Promise.all(page.map((run) => this.executionResume(reader, run as ExecutionJob)))
             : page,
-        has_more: rows.length > input.limit,
+        has_more: rows.length > page.length,
         next_offset: input.offset + page.length,
       };
     }
@@ -6612,7 +6623,7 @@ export class Application {
               omission: {
                 section: 'prior_checkpoints',
                 retrieve_with: 'ticket_history',
-                arguments: { ...history('checkpoints'), offset: 1, limit },
+                arguments: { ...history('checkpoints'), offset: 1, limit: 10 },
                 required_before: 'execution' as const,
               },
             },
@@ -6802,20 +6813,15 @@ export class Application {
           ...(reviewer ? { required_before: 'review' as const } : {}),
         };
       const resumeHistory = {
-        prior_checkpoints: { count: checkpoints.length - 1, kind: 'checkpoints', offset: limit + 1 },
-        execution_outcomes: { count: runs.length, kind: 'executions', offset: limit },
-        recent_changes: { count: changes.length, kind: 'changes', offset: limit },
+        prior_checkpoints: { count: checkpoints.length - 1, offset: limit + 1 },
+        execution_outcomes: { count: runs.length, offset: limit },
+        recent_changes: { count: changes.length, offset: limit },
       }[section.name];
       if (resumeHistory && resumeHistory.count > limit)
         addedNotice = {
           ...section.omission,
           section: `${section.name}_more`,
-          arguments: {
-            ...history(resumeHistory.kind),
-            limit,
-            offset: resumeHistory.offset,
-            ...(section.name === 'recent_changes' ? { after_sequence: afterSequence } : {}),
-          },
+          arguments: { ...section.omission.arguments, offset: resumeHistory.offset },
         };
       const delta =
         cost - this.responseTokens(section.omission) + (addedNotice ? this.responseTokens(addedNotice) : 0);

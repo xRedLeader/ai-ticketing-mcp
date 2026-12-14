@@ -426,6 +426,12 @@ it('delivers exact retained context and all required pages after an authorized c
     new Set([0, 1, 2, 3].map((i) => `Decision ${i}: preserve the owner check.`)),
   );
   const cold = f.calls.slice();
+  const history = cold.filter(
+    (call) => call.name === 'ticket_history' && call.arguments.kind === 'checkpoints',
+  );
+  assert.equal(history.length, 1);
+  assert.equal(history[0]!.arguments.limit, 10);
+  assert.equal(history[0]!.data.items.length, 4);
   assert.equal(cold[0]!.arguments.if_none_match, undefined);
   assert.equal(
     first.retrieved.length,

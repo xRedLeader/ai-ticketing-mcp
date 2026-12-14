@@ -16,6 +16,7 @@ export function registerExecutionArtifactContracts(name: string, factory: () => 
       try {
         await work(f);
       } finally {
+        await f.app.closeTokenAccounting();
         if (f.dispose) await f.dispose();
         else {
           await f.storage.close();

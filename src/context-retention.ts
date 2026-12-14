@@ -1,5 +1,5 @@
 import { ensure } from './contracts.js';
-import { serializeSuccessEnvelope } from './envelope.js';
+import { boundedSuccessEnvelope } from './envelope.js';
 
 interface Entry {
   readonly text: string;
@@ -41,9 +41,11 @@ export class RetainedResponses {
 
   save(key: string, data: unknown) {
     if (this.limit === 0) return;
-    const text = serializeSuccessEnvelope(data);
-    const bytes = Buffer.byteLength(key, 'utf8') + Buffer.byteLength(text, 'utf8');
+    const keyBytes = Buffer.byteLength(key);
+    const text = boundedSuccessEnvelope(data, this.limit - keyBytes);
     this.delete(key);
+    if (text === undefined) return;
+    const bytes = keyBytes + Buffer.byteLength(text);
     if (bytes > this.limit) return;
     for (const oldest of this.entries.keys()) {
       if (this.used <= this.limit - bytes) break;

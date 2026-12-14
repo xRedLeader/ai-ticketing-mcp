@@ -286,33 +286,44 @@ class Recorder implements ProfileRecorder {
     this.run.segments.push({ file, first_seq: seq, last_seq: seq, records: 0, bytes: 0 });
   }
   private async drain() {
-    let active: Queued | undefined;
     try {
       while (this.head < this.queue.length) {
-        const item = (active = this.queue[this.head]!);
-        try {
-          const current = this.run.segments.at(-1);
-          if (!current || current.bytes + item.bytes.length > this.run.limits.max_file_bytes)
-            await this.nextSegment(item.seq);
-          let offset = 0;
-          while (offset < item.bytes.length) {
-            const { bytesWritten } = await this.handle!.write(item.bytes, offset);
-            if (!bytesWritten) throw new Error('WRITE_FAILED');
-            offset += bytesWritten;
+        const first = this.queue[this.head]!;
+        const current = this.run.segments.at(-1);
+        if (!current || current.bytes + first.bytes.length > this.run.limits.max_file_bytes)
+          await this.nextSegment(first.seq);
+        const segment = this.run.segments.at(-1)!;
+        // Drain the current burst without copying payloads or crossing a rotation boundary.
+        const buffers = [first.bytes];
+        let size = first.bytes.length;
+        while (buffers.length < 64 && this.head + buffers.length < this.queue.length) {
+          const next = this.queue[this.head + buffers.length]!.bytes;
+          if (segment.bytes + size + next.length > this.run.limits.max_file_bytes) break;
+          buffers.push(next);
+          size += next.length;
+        }
+        let { bytesWritten } =
+          buffers.length === 1 ? await this.handle!.write(first.bytes) : await this.handle!.writev(buffers);
+        if (!bytesWritten) throw new Error('WRITE_FAILED');
+        while (bytesWritten > 0) {
+          const item = this.queue[this.head]!;
+          // A short write can stop inside a record. Credit only complete records.
+          while (bytesWritten < item.bytes.length) {
+            const rest = await this.handle!.write(item.bytes, bytesWritten);
+            if (!rest.bytesWritten) throw new Error('WRITE_FAILED');
+            bytesWritten += rest.bytesWritten;
           }
-          const segment = this.run.segments.at(-1)!;
+          bytesWritten -= item.bytes.length;
           segment.bytes += item.bytes.length;
           segment.last_seq = item.seq;
           segment.records++;
           this.metrics.profile_records_written++;
           if (item.message) this.metrics.profile_messages_written++;
           this.metrics.profile_bytes_written += item.bytes.length;
-        } finally {
           this.metrics.profile_queue_bytes -= item.bytes.length;
           this.queue[this.head] = undefined;
           this.head++;
         }
-        active = undefined;
         if (this.head >= 1024 && this.head * 2 >= this.queue.length) {
           this.queue = this.queue.slice(this.head);
           this.head = 0;
@@ -325,7 +336,6 @@ class Recorder implements ProfileRecorder {
       this.fail('WRITE_FAILED');
       this.disabled = true;
       // The partially written record and queued tail are incomplete even if a prefix reached disk.
-      if (active) this.gap(active.seq, 'io_error');
       for (; this.head < this.queue.length; this.head++) this.gap(this.queue[this.head]!.seq, 'io_error');
       this.queue = [];
       this.head = 0;
@@ -437,7 +447,11 @@ async function retainedReservation(root: string, quota: number, nextBytes: numbe
       if (!stat.isFile() || stat.size > manifestBytes) throw new Error('INVALID_CAPTURE_MANIFEST');
       const run = JSON.parse(await file.readFile('utf8')) as ProfileRun;
       const maximum = diskReservation(run.limits.max_file_bytes, run.limits.max_files);
-      closed = run.status === 'closed' && !!run.ended_at;
+      // A drained recorder keeps its error status for analysis but can no longer append segments.
+      closed =
+        (run.status === 'closed' || run.status === 'error') &&
+        typeof run.ended_at === 'string' &&
+        Date.parse(run.ended_at) >= Date.parse(run.started_at);
       reserved += closed ? 2 * manifestBytes : maximum;
       // An open recorder may rotate before admission completes. Reserve its whole remaining window.
       if (!closed) openReservation += maximum;

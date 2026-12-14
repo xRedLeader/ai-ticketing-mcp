@@ -2,7 +2,8 @@ import { it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import type { Transport } from '@modelcontextprotocol/server';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -45,6 +46,38 @@ it('preflights a transition from unlimited to bounded without touching the old c
     assert.equal((await profileCapacity(fresh, reservation)).ready, true);
     assert.deepEqual(await readdir(directory), before);
     await (await start(fresh.directory, reservation)).close();
+  });
+});
+
+it('keeps a live errored capture reserved and releases only its unused capacity after shutdown', async (t) => {
+  await captureDirectory(async (directory) => {
+    const options = { directory, maxFileBytes: 1024, maxFiles: 1 };
+    const recorder = await createProfileRecorder(options);
+    const transport: Transport = { async start() {}, async send() {}, async close() {} };
+    recorder.wrapTransport(transport, { transport: 'http', profile: 'worker' });
+    transport.onmessage!({ jsonrpc: '2.0', id: 1, method: 'ping' });
+    transport.onerror!(new Error('Disconnected'));
+    const manifest = join(recorder.runDirectory, 'run.json');
+    const quota = 2 * reservation - 1;
+    try {
+      await t.waitFor(async () => assert.equal(JSON.parse(await readFile(manifest, 'utf8')).status, 'error'));
+      assert.equal((await profileCapacity(options, quota)).ready, false);
+    } finally {
+      await recorder.close();
+    }
+    const before = await readFile(manifest, 'utf8');
+    const run = JSON.parse(before);
+    assert.equal(run.status, 'error');
+    assert.ok(run.ended_at);
+    assert.ok(run.counters.profile_bytes_written > 0);
+    const used = 2 * 256 * 1024 + run.counters.profile_bytes_written;
+    const report = await profileCapacity(options, used + reservation);
+    assert.equal(report.open_reservation_bytes, 0);
+    assert.equal(report.reserved_bytes, used);
+    assert.equal(report.ready, true);
+    await assert.rejects(start(directory, used + reservation - 1), /CAPTURE_QUOTA/);
+    await (await start(directory, used + reservation)).close();
+    assert.equal(await readFile(manifest, 'utf8'), before);
   });
 });
 
