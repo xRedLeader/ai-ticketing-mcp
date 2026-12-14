@@ -277,6 +277,35 @@ it('rotates bounded segments per unique run and drains every queued record on id
   );
 });
 
+it('batches a burst and resumes a partial vector write inside the second record', async (t) => {
+  await withRecorder(async (recorder, directory) => {
+    const probe = await open(join(directory, 'prototype-probe'), 'wx');
+    const prototype = Object.getPrototypeOf(probe);
+    const writev = prototype.writev;
+    await probe.close();
+    const batches: number[] = [];
+    t.mock.method(prototype, 'writev', function (this: unknown, buffers: Buffer[]) {
+      batches.push(buffers.length);
+      if (batches.length === 1) return writev.call(this, [buffers[0], buffers[1]!.subarray(0, 7)]);
+      return writev.call(this, buffers);
+    });
+    const original = transport();
+    recorder.wrapTransport(original, { transport: 'http', profile: 'worker' });
+    for (let id = 0; id < 150; id++) original.onmessage!(ping(id));
+    await recorder.close();
+    const { run, records, raw } = await files(recorder);
+    assert.equal(run.status, 'closed');
+    assert.deepEqual(batches, [64, 64, 64, 20]);
+    assert.deepEqual(
+      records.map((row) => row.seq),
+      Array.from({ length: 150 }, (_, i) => i + 1),
+    );
+    assert.equal(run.counters.profile_queue_bytes, 0);
+    assert.equal(run.counters.profile_records_dropped, 0);
+    assert.equal(run.counters.profile_bytes_written, Buffer.byteLength(raw));
+  });
+});
+
 it('fails open on disk errors and emits one fixed diagnostic without exposing error messages', async () => {
   const warnings: string[] = [];
   const stderr = mock.method(fs, 'write', ((_fd: unknown, chunk: unknown, callback: unknown) => {

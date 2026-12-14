@@ -427,6 +427,7 @@ async function main() {
         clearInterval(deliveryTimer);
         await server.close();
         await Promise.all([indexing, delivering]);
+        await app.closeTokenAccounting();
         await profiler?.close();
         await timing?.close();
         await app.searchAdapter.close();
@@ -470,6 +471,7 @@ async function main() {
         closing = true;
         server.close(() => {
           void (async () => {
+            await app.closeTokenAccounting();
             await profiler?.close();
             await timing?.close();
             await app.searchAdapter.close();
@@ -485,6 +487,7 @@ async function main() {
     throw new DomainError('INVALID_INPUT', `Unknown command: ${command}`);
   } finally {
     if (!keepAlive) {
+      await app.closeTokenAccounting();
       await profiler?.close();
       await timing?.close();
       await app.searchAdapter.close();

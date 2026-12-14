@@ -1,6 +1,46 @@
 import { it } from 'node:test';
 import assert from 'node:assert/strict';
+import { getEncoding } from 'js-tiktoken';
 import { countReferenceTokens, queryExcerpt } from '../src/tokens.js';
+
+it('matches ordinary o200k_base encoding across overlapping merges and Unicode boundaries', () => {
+  const encoding = getEncoding('o200k_base');
+  const samples = [
+    '',
+    'literal <|endoftext|> <|fim_prefix|> 🧪',
+    ' \r\n \t'.repeat(30),
+    'a'.repeat(513),
+    'abababa'.repeat(75),
+    '1234567890'.repeat(20),
+    '🧬हिन्दी東京İ e\u0301\ud800 \udfff',
+    "I'll I'M they'd we're shouldn't",
+  ];
+  const alphabet = Array.from('aaabbbggghhhXYZ_+=/ 12\r\n\té🧪証漢ל');
+  let seed = 37;
+  for (let length = 1; length <= 256; length++) {
+    let text = '';
+    for (let i = 0; i < length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      text += alphabet[seed % alphabet.length];
+    }
+    samples.push(text);
+  }
+  for (const text of samples)
+    assert.equal(countReferenceTokens(text), encoding.encode(text, [], []).length, JSON.stringify(text));
+});
+
+it('prices long checkpoint runs exactly without rescanning all pairs after each merge', () => {
+  // Frozen ordinary o200k_base counts from the slow recovery fixture.
+  for (const [index, char, expected] of [
+    [318, 'g', 7177],
+    [319, 'h', 3597],
+  ] as const) {
+    const body = ('checkpoint-' + index + '|').padEnd(14336, char);
+    const decisions = ['decision-' + index];
+    assert.equal(countReferenceTokens(JSON.stringify({ body, decisions })), expected);
+    assert.equal(countReferenceTokens('1\n' + JSON.stringify({ body, decisions })), expected + 2);
+  }
+});
 
 it('counts ordinary special-token strings and centers bounded Unicode excerpts on the query', () => {
   assert.ok(countReferenceTokens('literal <|endoftext|> <|fim_prefix|> 🧪') > 0);

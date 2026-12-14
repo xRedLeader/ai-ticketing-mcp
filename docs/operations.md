@@ -230,7 +230,11 @@ MCP_PROFILE_DIRECTORY=.local/token-profiles
 REFERENCE_TOKEN_METRICS=false
 ```
 
-An unset `MCP_PROFILE_CAPTURE` defaults to `false` and creates no capture directory or files. Only literal `true` and `false` are accepted. Existing local settings are preserved by `scripts/setup.mjs`. Capture records requests, responses and notifications behind the MCP transport for both stdio and HTTP. Tokenization happens in the offline report command. `REFERENCE_TOKEN_METRICS` independently controls aggregate token counting.
+An unset `MCP_PROFILE_CAPTURE` defaults to `false` and creates no capture directory or files. Only literal `true` and `false` are accepted. Existing local settings are preserved by `scripts/setup.mjs`. Capture records requests, responses and notifications behind the MCP transport for both stdio and HTTP. Tokenization happens in the offline report command.
+
+`REFERENCE_TOKEN_METRICS=true` independently enables aggregate accounting in one background worker per application. Its queue accepts up to 1,024 distinct pending inputs totaling at most 8 MiB of UTF-8 text. Identical pending requests or results share work and receive credit for every call. The tokenizer keeps at most 256 SHA-256 digests and counts for long repeated pieces per isolate. It retains no source text in this lookup. The CLI drains pending work on orderly shutdown.
+
+Before comparing totals, check `ai_ticketing_token_accounting_pending` (samples) and `ai_ticketing_token_accounting_pending_bytes` (distinct payloads) have drained. An increase in `ai_ticketing_token_accounting_dropped` (overload or oversized input) or `ai_ticketing_token_accounting_failures` means the totals are incomplete. Requests still complete when accounting falls behind. Use the offline report on a complete capture for a full recount.
 
 Each server process creates a unique run directory under `MCP_PROFILE_DIRECTORY` and prints its location to stderr. Numbered `events-*.jsonl` files store the parsed JSON-RPC messages as serialized JSON strings, with sequence numbers, connection IDs, timestamps, transport and profile. Each HTTP POST gets its own connection ID, so repeated numeric request IDs from different clients cannot collide. Outgoing snapshots have separate send outcomes; a snapshot alone does not prove successful delivery. Authorization headers, environment variables and SDK connection extras are never captured. Requests rejected before the authenticated HTTP MCP transport, and malformed input that the transport cannot parse, have no captured raw body. Existing HTTP status logs and transport diagnostics cover those boundaries without retaining credentials from headers.
 
@@ -254,6 +258,8 @@ MCP_PROFILE_MAX_FILES=8
 MCP_PROFILE_MAX_QUEUE_BYTES=16777216
 MCP_PROFILE_MAX_RETAINED_BYTES=536870912
 ```
+
+The recorder batches up to 64 queued records per write and rotates only between records. Check `profile_records_dropped` for records lost before they reached disk and `profile_records_evicted` for records removed by rotation. Both must stay at zero for a complete run. In a local five-client test, two recoveries of a 320-checkpoint ticket wrote about 91 MiB. The default eight segments rotated out older records. For that workload, `MCP_PROFILE_MAX_FILES=16` retained the full run. Check shared quota and free space before increasing the window.
 
 For a development directory whose retention you manage separately, set `MCP_PROFILE_MAX_RETAINED_BYTES=unlimited` and `MCP_PROFILE_CAPTURE=true`. File rotation and queue limits still apply to each run. The directory can grow across restarts. Keep the numeric shared quota in environments that need a total disk budget.
 

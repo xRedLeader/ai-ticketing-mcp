@@ -58,6 +58,7 @@ export function createHttpServer(app: Application, config: HttpConfig) {
   const validateOrigin = originValidation(
     (config.allowedOrigins ?? [url.hostname]).map((host) => host.trim()),
   );
+  app.prepareTokenAccounting?.();
   let active = 0;
   let readiness = 0;
   let waits = 0;

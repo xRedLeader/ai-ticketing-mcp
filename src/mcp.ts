@@ -38,6 +38,7 @@ export function createMcpServer(
 ) {
   profile = parseMcpProfile(profile);
   const http = transport && 'signal' in transport ? transport : undefined;
+  if (!http) app.prepareTokenAccounting?.();
   const profileHint = http?.onDemand
     ? 'Worker tools are loaded. Use profile_tool on this connection for planner (create tickets), executor (runs), researcher (spikes), reviewer (decisions), or full (all tools). Use full.ticket_evidence_upload for local receipts. Inspect planner.tickets_create by name, then supply args to call it. Project roles and OAuth scopes still apply.'
     : `Current profile is ${profile}. Use planner to create tickets, worker to claim work, executor to run recipes, researcher for spikes, reviewer for decisions, or full for all tools. ` +

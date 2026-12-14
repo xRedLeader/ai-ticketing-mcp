@@ -112,7 +112,9 @@ Optional context prioritizes the latest checkpoint, unanswered nonblocking quest
 
 Submission history pages have a 1 MiB data budget. Follow `next_offset` while `has_more` is true. If a single submission exceeds the budget, it appears alone with partial evidence and `next_evidence_offset`. Use its `id` as `item_id` with `kind: "submissions"` and pass that value as `evidence_offset` until the evidence cursor is absent. Retrieve the remaining evidence before review.
 
-For paged unanswered nonblocking questions, call `ticket_history` with `kind:'notes'` and `nonblocking_unanswered:true`, without `item_id`. Results use creation-time/ID ascending order and support ordinary offset paging. Context omission references restart at offset zero because answering an already delivered question can shift the filtered positions; clients deduplicate questions by IDs already received. Ordinary history and exact-item retrieval retain their existing behavior.
+Prior checkpoint omissions request up to ten rows per `ticket_history` call, even for a one-row brief preview. Checkpoint pages target 256 KiB of serialized UTF-8. A larger single checkpoint travels alone and intact. Follow `has_more` and `next_offset` even when a page is shorter than the requested limit.
+
+For paged unanswered nonblocking questions, call `ticket_history` with `kind:'notes'` and `nonblocking_unanswered:true`, without `item_id`. Results use creation-time/ID ascending order and support ordinary offset paging. Context omission references restart at offset zero because answering an already delivered question can shift the filtered positions. Clients deduplicate questions by IDs already received.
 
 A client retaining full context may send its fingerprint as `if_none_match`. The server rebuilds and authorizes state before returning `{fingerprint,not_modified:true}`. Fingerprints cover permissions, requirements, project/dependency/history changes, effective lease expiration, detail, and budget. There is no server context cache or partial delta.
 
