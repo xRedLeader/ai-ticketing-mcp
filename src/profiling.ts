@@ -447,7 +447,11 @@ async function retainedReservation(root: string, quota: number, nextBytes: numbe
       if (!stat.isFile() || stat.size > manifestBytes) throw new Error('INVALID_CAPTURE_MANIFEST');
       const run = JSON.parse(await file.readFile('utf8')) as ProfileRun;
       const maximum = diskReservation(run.limits.max_file_bytes, run.limits.max_files);
-      closed = run.status === 'closed' && !!run.ended_at;
+      // A drained recorder keeps its error status for analysis but can no longer append segments.
+      closed =
+        (run.status === 'closed' || run.status === 'error') &&
+        typeof run.ended_at === 'string' &&
+        Date.parse(run.ended_at) >= Date.parse(run.started_at);
       reserved += closed ? 2 * manifestBytes : maximum;
       // An open recorder may rotate before admission completes. Reserve its whole remaining window.
       if (!closed) openReservation += maximum;
