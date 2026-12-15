@@ -116,6 +116,44 @@ it('distinguishes progress from ambiguous or incomplete decisions and only obser
   await run([start, progress, msg('{"decision":"approve"}'), end], 'invalid_schema', 'CODEX_DECISION_SCHEMA');
 });
 
+it('rejects overwritten decision fields and inconsistent native message lifecycles', async () => {
+  const call = { name: 'ticket_review', arguments: { ...verdict, feedback: 'Checked "a": "b" and C:\\' } };
+  const text = JSON.stringify(call);
+  const part = (type: string, fields: Record<string, unknown> = {}) => ({
+    type,
+    item: { type: 'agent_message', id: 'item_1', ...fields },
+  });
+  const complete = part('item.completed', { text });
+  const begin = part('item.started');
+  const invoke = (items: unknown[]) =>
+    codexReview({ ...config, bindingReviews: true }, 'fixture', 'fixture', async () => ({
+      stdout: [start, ...items, end].map((event) => JSON.stringify(event)).join('\n'),
+    }));
+  assert.deepEqual(
+    await invoke([begin, part('item.updated', { text: text.slice(0, 12) }), complete]),
+    call.arguments,
+  );
+  for (const duplicate of [
+    text.replace('"decision"', '"decision":"request_changes","dec\\u0069sion"'),
+    text.replace(
+      '"arguments"',
+      '"arguments":{"decision":"request_changes","feedback":"earlier"},"arguments"',
+    ),
+    text.replace('"name"', '"name":"ticket_update","name"'),
+  ]) {
+    await assert.rejects(invoke([part('item.completed', { text: duplicate })]), {
+      code: 'CODEX_DECISION_SCHEMA',
+    });
+  }
+  for (const items of [
+    [begin, begin, complete],
+    [part('item.completed', { text: 'Checking.' }), complete],
+    [part('item.started', { phase: 'commentary' }), complete],
+    [part('item.updated', { text: text.replace('approve', 'request_changes') }), complete],
+  ])
+    await assert.rejects(invoke(items), { code: 'CODEX_UNEXPECTED_EVENT' });
+});
+
 it('observes only reported usage metadata on successful and failed native turns', async () => {
   const observations: any[] = [];
   const options = {

@@ -46,18 +46,33 @@ function validateReview(events, binding) {
     return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
   const items = events.slice(start + 1, -1);
   const outstanding = new Map();
+  const completed = new Set();
   for (const { type, item } of items) {
     if (
       !['item.started', 'item.updated', 'item.completed'].includes(type) ||
       !['reasoning', 'agent_message', 'plan'].includes(item?.type)
     )
       return reject('CODEX_UNEXPECTED_EVENT', 'unexpected_event');
-    // Completed messages can arrive alone. A started or updated item must finish in this turn.
-    if (outstanding.has(item.id) && outstanding.get(item.id) !== item.type)
+    // The CLI also emits standalone completions. Never let a second item overwrite one.
+    if (type === 'item.completed' && item.id === undefined) continue;
+    if (typeof item.id !== 'string' || !item.id) return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
+    const previous = outstanding.get(item.id);
+    if (
+      completed.has(item.id) ||
+      (type === 'item.started' && previous) ||
+      (previous && previous.type !== item.type) ||
+      (previous?.phase != null && previous.phase !== item.phase) ||
+      (item.type === 'agent_message' &&
+        previous?.text != null &&
+        (typeof previous.text !== 'string' ||
+          typeof item.text !== 'string' ||
+          !item.text.startsWith(previous.text)))
+    )
       return reject('CODEX_UNEXPECTED_EVENT', 'unexpected_event');
-    if (type === 'item.completed') outstanding.delete(item.id);
-    else if (typeof item.id === 'string' && item.id) outstanding.set(item.id, item.type);
-    else return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
+    if (type === 'item.completed') {
+      outstanding.delete(item.id);
+      completed.add(item.id);
+    } else outstanding.set(item.id, item);
   }
   if (outstanding.size) return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
 
@@ -89,6 +104,11 @@ function validateReview(events, binding) {
   }
   const parsed = (binding ? bindingCall : reviewDecision).safeParse(value);
   if (!parsed.success) return reject('CODEX_DECISION_SCHEMA', 'invalid_schema');
+  // JSON.parse keeps the last occurrence of each key. After strict shape validation,
+  // any extra member in the source overwrote a field. Skip escaped quotes inside strings.
+  const members = last.text.replace(/\\./g, '').match(/"\s*:/g)?.length;
+  if (members !== Object.keys(value).length + (binding ? Object.keys(value.arguments).length : 0))
+    return reject('CODEX_DECISION_SCHEMA', 'invalid_schema');
   return { decision: binding ? parsed.data.arguments : parsed.data, validation };
 }
 
