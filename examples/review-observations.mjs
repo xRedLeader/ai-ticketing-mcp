@@ -28,18 +28,55 @@ export function reportedUsage(usage) {
     result.reasoning_output_tokens = null;
   return result;
 }
-export function codexUsage(stdout) {
+export function codexEvents(stdout) {
   try {
-    const terminal = stdout
+    return stdout
       .trim()
       .split(/\r?\n/)
-      .map((line) => JSON.parse(line))
-      .filter((event) => ['turn.completed', 'turn.failed'].includes(event.type));
-    return reportedUsage(terminal.length === 1 ? terminal[0].usage : null);
+      .map((line) => JSON.parse(line));
   } catch {
-    return reportedUsage();
+    // Never include the native parser exception, which can quote the response.
+    return null;
   }
 }
+
+export function codexUsage(stdout) {
+  const events = Array.isArray(stdout) ? stdout : codexEvents(stdout);
+  const terminal = events?.filter((event) => ['turn.completed', 'turn.failed'].includes(event?.type));
+  return reportedUsage(terminal?.length === 1 ? terminal[0].usage : null);
+}
+
+const count = z.number().int().nonnegative();
+const codexValidation = z
+  .object({
+    messages: count,
+    phases: z
+      .object({
+        missing: count,
+        null: count,
+        commentary: count,
+        final_answer: count,
+        other: count,
+      })
+      .strict(),
+    outcome: z.enum([
+      'accepted',
+      'invalid_stream',
+      'incomplete_turn',
+      'unexpected_event',
+      'invalid_message',
+      'unknown_phase',
+      'no_final',
+      'multiple_finals',
+      'nonterminal_final',
+      'ambiguous_progress',
+      'invalid_json',
+      'invalid_schema',
+      'provider_failed',
+      'process_failed',
+    ]),
+  })
+  .strict();
 
 const identifier = z.string().regex(/^[A-Za-z0-9:_-]{1,180}$/);
 export const observationSchema = z
@@ -69,6 +106,7 @@ export const observationSchema = z
     binding_revision: z.number().int().positive().nullable().optional(),
     interruption_basis: z.literal('lease_expired').optional(),
     transport: z.enum(['codex-cli', 'openai-responses']).optional(),
+    codex_validation: codexValidation.optional(),
     decision: z.enum(['approve', 'request_changes']).optional(),
     review_id: identifier.optional(),
     code: z

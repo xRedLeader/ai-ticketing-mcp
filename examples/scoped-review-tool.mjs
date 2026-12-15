@@ -2,20 +2,20 @@ import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport, McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
-const args = z
+export const reviewDecision = z
   .object({
     decision: z.enum(['approve', 'request_changes']),
     feedback: z.string().trim().min(1).max(16000),
   })
   .strict();
-export const bindingCall = z.object({ name: z.literal('ticket_review'), arguments: args }).strict();
+export const bindingCall = z.object({ name: z.literal('ticket_review'), arguments: reviewDecision }).strict();
 export const bindingCallSchema = z.toJSONSchema(bindingCall);
 
 // Only the dispatcher supplies actor, project, submission, revision and receipt key.
 export async function callScopedReview(execute, scope, verdict) {
   let recorded;
   const server = new McpServer({ name: 'assigned-review', version: '1' });
-  server.registerTool('ticket_review', { inputSchema: args }, async (input) => {
+  server.registerTool('ticket_review', { inputSchema: reviewDecision }, async (input) => {
     try {
       recorded = await execute('ticket_review', { ...input, ...scope, automatic: true });
       return { content: [{ type: 'text', text: 'recorded' }] };
