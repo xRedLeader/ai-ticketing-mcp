@@ -3682,6 +3682,7 @@ export class Application {
       [
         'project_update',
         'project_dispatcher_register',
+        'review_retry',
         'member_set',
         'run_cancel',
         'knowledge_promote',
@@ -4924,6 +4925,26 @@ export class Application {
         });
         return { ticket, submission };
       }
+      case 'review_retry': {
+        this.version(ticket, input.expected_revision);
+        ensure(ticket.status === 'in_review', 'INVALID_TRANSITION', 'Ticket is not awaiting review.');
+        const progress = await this.pendingReviewProgress(tx, project, ticket, this.timestamp());
+        ensure(
+          progress?.retry_fingerprint &&
+            progress.retry_fingerprint === input.retry_fingerprint &&
+            progress.submission_id === input.submission_id,
+          'REVIEW_RETRY_UNAVAILABLE',
+          'Read ticket_get for the current failed shared review. Active, queued or decided reviews cannot be retried.',
+        );
+        const request = {
+          ticket_id: ticket.id,
+          ticket_revision: ticket.revision,
+          submission_id: progress.submission_id,
+          retry_fingerprint: progress.retry_fingerprint,
+        };
+        await this.event(tx, project, actor, 'review.retry_requested', ticket.id, request);
+        return { ...request, state: 'queued' };
+      }
       case 'ticket_review': {
         this.version(ticket, input.expected_revision);
         if (input.automatic) {
@@ -5073,7 +5094,7 @@ export class Application {
       });
       eligible = event?.data.submission_id === submission.id;
     }
-    return reviewProgressView({
+    const view = reviewProgressView({
       project,
       ticket,
       submission,
@@ -5085,6 +5106,26 @@ export class Application {
       now: Date.parse(at),
       route: effectiveReviewRoute(project, enrollment, watchers, Date.parse(at)),
     });
+    if (!view?.retry_fingerprint) return view;
+    const [retry] = await reader.find('events', {
+      where: { project_id: project.id, entity_id: ticket.id, type: 'review.retry_requested' },
+      order: [{ field: 'seq', direction: 'desc' }],
+      limit: 1,
+    });
+    if (
+      retry?.data.retry_fingerprint !== view.retry_fingerprint ||
+      retry.data.submission_id !== submission.id ||
+      retry.data.ticket_revision !== ticket.revision
+    )
+      return view;
+    return {
+      submission_id: submission.id,
+      requirements_revision: submission.requirements_revision,
+      state: 'queued' as const,
+      reason: 'pending' as const,
+      last_progress_at: retry.created_at,
+      next: { role: 'dispatcher' as const, actor_id: project.reviewer_actor_id },
+    };
   }
   private async details(
     reader: Reader,

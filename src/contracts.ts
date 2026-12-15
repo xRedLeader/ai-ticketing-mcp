@@ -138,6 +138,7 @@ export type ReviewProgressReason =
   | 'record_unconfirmed'
   | 'progress_unavailable';
 export interface ReviewProgress {
+  retry_fingerprint?: string;
   submission_id: string;
   requirements_revision: number;
   state: 'queued' | 'reviewing' | 'awaiting_human_action' | 'unable_to_dispatch' | 'recorded' | 'unknown';

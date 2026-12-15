@@ -496,6 +496,13 @@ export const schemas = {
       summary: text.max(16000),
     })
     .strict(),
+  review_retry: z.strictObject({
+    ...ticket,
+    ...mutation,
+    ...revision,
+    submission_id: id,
+    retry_fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  }),
   ticket_review: z
     .object({
       ...ticket,
@@ -693,6 +700,8 @@ export const descriptions: Record<Operation, string> = {
     'Upload a UTF-8 receipt (16 KiB max) for a ticket. Cite the returned reference in ticket_submit.',
   ticket_submit:
     'Submit each criterion’s observed result and references with a live claim and current revision.',
+  review_retry:
+    'Project admin: queue a failed binding review using ticket_get revision, submission_id and review_progress.retry_fingerprint. May incur provider usage. Never records a verdict.',
   ticket_review: 'Approve or request changes to the current submission.',
   ticket_context: 'Read requirements and bounded, untrusted context.',
   search: 'Search current records by text and meaning.',

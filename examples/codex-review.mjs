@@ -18,7 +18,7 @@ const startupEvent = (event, index) =>
     event.item?.type === 'error' &&
     event.item.message === disabledHostNotice);
 
-function rateLimited(stdout) {
+function transientFailure(stdout) {
   try {
     const events = stdout
       .trim()
@@ -28,16 +28,31 @@ function rateLimited(stdout) {
     const failure = events.at(-1);
     const message = failure?.error?.message;
     // shortcut: Codex 0.172.0 exec drops typed metadata; use typed HTTP status if exec adds it.
-    return (
-      failure?.type === 'turn.failed' &&
+    const status =
       typeof message === 'string' &&
-      /^exceeded retry limit, last status: 429 Too Many Requests(?:, request id: [A-Za-z0-9_-]{1,128})?$/.test(
+      /^exceeded retry limit, last status: (429 Too Many Requests|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)(?:, request id: [A-Za-z0-9_-]{1,128})?$/.exec(
         message,
-      ) &&
+      );
+    if (
+      failure?.type === 'turn.failed' &&
+      status &&
       start >= 0 &&
       events.slice(0, start).every(startupEvent) &&
       events.slice(start + 1, -1).every((event) => event.type === 'error' && event.message === message)
-    );
+    ) {
+      if (status[1].startsWith('429'))
+        return new ReviewLaunchError({
+          message: 'Review request was rate-limited.',
+          code: 'RATE_LIMITED',
+          reviewUsage: codexUsage(stdout),
+        });
+      if (failure.usage == null)
+        return new ReviewLaunchError({
+          message: 'Review provider unavailable.',
+          code: 'PROVIDER_UNAVAILABLE',
+          reviewUsage: codexUsage(stdout),
+        });
+    }
   } catch {
     return false;
   }
@@ -78,28 +93,28 @@ export function runCodex(binary, args, cwd, input) {
         // Native diagnostics can contain submitted evidence. Keep them out of dispatcher logs.
         if (!error) {
           if (input !== undefined && !inputDelivered)
-            return reject(new Error('Codex closed before the review packet was written.'));
+            return reject(
+              Object.assign(new Error('Codex closed before the review packet was written.'), {
+                code: 'CODEX_STDIN',
+              }),
+            );
           return resolve({ stdout, stderr });
         }
         const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        if (
-          !bounded &&
-          Number.isInteger(error.code) &&
-          input !== undefined &&
-          inputDelivered &&
-          rateLimited(stdout)
-        )
-          return reject(
-            new ReviewLaunchError({
-              message: 'Review request was rate-limited.',
-              code: 'RATE_LIMITED',
-              reviewUsage: codexUsage(stdout),
-            }),
-          );
+        if (!bounded && Number.isInteger(error.code) && input !== undefined && inputDelivered) {
+          const transient = transientFailure(stdout);
+          if (transient) return reject(transient);
+        }
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
         );
         failure.reviewUsage = codexUsage(stdout);
+        failure.code =
+          error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+            ? 'CODEX_OUTPUT_LIMIT'
+            : error.killed
+              ? 'CODEX_TIMEOUT'
+              : 'CODEX_EXIT';
         reject(
           error.syscall?.startsWith('spawn')
             ? new ReviewLaunchError({ message: failure.message, code: error.code })
@@ -220,14 +235,16 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       throw error;
     }
     config.observeReview?.('provider_usage', { usage: codexUsage(stdout) });
-    if (rateLimited(stdout))
-      throw new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' });
+    const transient = transientFailure(stdout);
+    if (transient) throw transient;
+    let code = 'CODEX_INVALID_STREAM';
     try {
       const events = stdout
         .trim()
         .split(/\r?\n/)
         .map((line) => JSON.parse(line));
       const start = events.findIndex((e) => e.type === 'turn.started');
+      code = 'CODEX_TURN_SEQUENCE';
       const items = events.slice(start + 1, -1);
       const messages = items.filter(
         (e) =>
@@ -236,25 +253,35 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       if (
         start >= 0 &&
         events.slice(0, start).every(startupEvent) &&
-        events.at(-1)?.type === 'turn.completed' &&
-        messages.length === 1 &&
-        [undefined, 'final_answer'].includes(messages[0].item.phase) &&
-        items.every(
-          (e) =>
-            ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
-            ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
-        )
+        events.at(-1)?.type === 'turn.completed'
       ) {
+        code = 'CODEX_UNEXPECTED_EVENT';
+        if (
+          !items.every(
+            (e) =>
+              ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
+              ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
+          )
+        )
+          throw new Error();
+        code = 'CODEX_MESSAGE_COUNT';
+        if (messages.length !== 1 || ![undefined, 'final_answer'].includes(messages[0].item.phase))
+          throw new Error();
+        code = 'CODEX_DECISION_JSON';
         const value = JSON.parse(messages[0].item.text);
+        code = 'CODEX_DECISION_SCHEMA';
         return config.bindingReviews ? bindingCall.parse(value).arguments : value;
       }
     } catch {
       // JSON parse errors can quote private input.
     }
-    throw new Error(
-      config.bindingReviews
-        ? 'Codex did not return one complete scoped ticket_review call.'
-        : 'Codex did not return one complete tool-free review decision.',
+    throw Object.assign(
+      new Error(
+        config.bindingReviews
+          ? 'Codex did not return one complete scoped ticket_review call.'
+          : 'Codex did not return one complete tool-free review decision.',
+      ),
+      { code },
     );
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 3 });

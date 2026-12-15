@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   ensure,
@@ -40,6 +41,10 @@ const id = z.uuid(),
   timestamp = z.iso.datetime();
 export const reviewProgressSchema = z
   .object({
+    retry_fingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     submission_id: id,
     requirements_revision: z.number().int().positive(),
     state: z.enum([
@@ -349,6 +354,18 @@ export function reviewProgressView({
   if (current) {
     const result = {
       ...base,
+      ...(current.source === 'shared' &&
+      route.authority === 'binding' &&
+      current.state === 'unable_to_dispatch' &&
+      ['review_failed', 'provider_unavailable'].includes(current.reason) &&
+      current.attempt_id &&
+      !current.decision &&
+      !current.review_id &&
+      !current.lease_expires_at &&
+      watcher?.state === 'healthy' &&
+      ['healthy', 'blocked'].includes(route.health)
+        ? { retry_fingerprint: createHash('sha256').update(current.attempt_id).digest('hex') }
+        : {}),
       last_progress_at: current.progress_at,
       ...(current.decision ? { decision: current.decision } : {}),
     };

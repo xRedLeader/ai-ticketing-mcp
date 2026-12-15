@@ -34,7 +34,24 @@ const transientLaunchCodes = new Set([
   'ENFILE',
   'ETXTBSY',
   'RATE_LIMITED',
+  'PROVIDER_UNAVAILABLE',
   'REVIEW_WATCHER_BUSY',
+]);
+const failureCodes = new Set([
+  ...transientLaunchCodes,
+  'REVIEW_DISPATCH_REVOKED',
+  'REVIEW_EVIDENCE_INCOMPLETE',
+  'REVIEW_INVALID_DECISION',
+  'CODEX_STDIN',
+  'CODEX_EXIT',
+  'CODEX_TIMEOUT',
+  'CODEX_OUTPUT_LIMIT',
+  'CODEX_INVALID_STREAM',
+  'CODEX_TURN_SEQUENCE',
+  'CODEX_UNEXPECTED_EVENT',
+  'CODEX_MESSAGE_COUNT',
+  'CODEX_DECISION_JSON',
+  'CODEX_DECISION_SCHEMA',
 ]);
 
 function reviewTransport(config) {
@@ -170,7 +187,7 @@ export async function scanReviews({
   const retryable = `((state='started' AND coalesce(lease_expires_at_ms, 0)<=:now)
     OR (state='failed' AND decision IS NULL AND retry_at_ms<=:now))`;
   const lookup =
-    db.prepare(`SELECT state, decision, attempts, attempt_id, reviewer_id, binding_revision, enrollment_generation, failure_code, ${retryable} AS retryable
+    db.prepare(`SELECT state, decision, attempts, attempt_id, reviewer_id, binding_revision, enrollment_generation, failure_code, retry_at_ms, ${retryable} AS retryable
     FROM review_dispatch WHERE submission_id=:id`);
   const replace = `((enrollment_generation IS NOT :generation)
     OR (reviewer_id IS NOT NULL AND reviewer_id<>:reviewer)
@@ -183,7 +200,8 @@ export async function scanReviews({
       attempts=CASE WHEN ${replace} THEN 1 ELSE attempts+1 END,
       reviewer_id=:reviewer, attempt_id=:attemptId, retry_at_ms=NULL, lease_expires_at_ms=:expires, binding_revision=:revision,
       enrollment_generation=:generation, failure_code=NULL
-    WHERE ${replace} OR (attempts<:max AND ${retryable})
+    WHERE ${replace} OR ((attempts<:max OR (state='failed' AND failure_code='REVIEW_WATCHER_BUSY')) AND ${retryable})
+      OR (state='failed' AND decision IS NULL AND retry_at_ms IS NULL AND attempt_id=:requestedAttempt)
     RETURNING attempts`);
   const exhaust = db.prepare(`UPDATE review_dispatch SET state='failed', lease_expires_at_ms=NULL,
     failure_code=coalesce(failure_code, 'REVIEW_INTERRUPTED')
@@ -314,9 +332,37 @@ export async function scanReviews({
         { attempt_id: previous.attempt_id, interruption_basis: 'lease_expired' },
         `${previous.attempt_id}:interrupted`,
       );
-    if (previous && previous.state !== 'decision' && !previous.retryable) {
+    // The project event authorizes one specific failed attempt. Only the ledger can consume it.
+    let requestedAttempt = null;
+    if (
+      bindingReviews &&
+      enrollmentGeneration &&
+      previous?.state === 'failed' &&
+      previous.attempt_id &&
+      !previous.decision &&
+      previous.retry_at_ms === null
+    ) {
+      const [request] = await app.storage.find('events', {
+        where: { project_id: projectId, entity_id: item.id, type: 'review.retry_requested' },
+        order: [{ field: 'seq', direction: 'desc' }],
+        limit: 1,
+      });
+      if (
+        request?.data.retry_fingerprint === createHash('sha256').update(previous.attempt_id).digest('hex') &&
+        request.data.submission_id === id &&
+        request.data.ticket_revision === revision
+      )
+        requestedAttempt = previous.attempt_id;
+    }
+    if (previous && previous.state !== 'decision' && !previous.retryable && !requestedAttempt) {
       progressAttempt = previous.attempt_id;
       if (previous.state === 'failed') {
+        if (previous.retry_at_ms !== null) {
+          await progress('queued', 'pending', {
+            progress_at: observedAt('attempt_failed', previous.attempt_id),
+          });
+          continue;
+        }
         await progress(
           previous.failure_code === 'REVIEW_EVIDENCE_INCOMPLETE'
             ? 'awaiting_human_action'
@@ -353,7 +399,15 @@ export async function scanReviews({
       }
       continue;
     }
-    if (previous?.attempts >= maxAttempts && previous.state !== 'decision') {
+    // An operator's extra attempt may have waited on admission without sending anything.
+    const waitingForAdmission =
+      previous?.state === 'failed' && previous.failure_code === 'REVIEW_WATCHER_BUSY';
+    if (
+      !requestedAttempt &&
+      !waitingForAdmission &&
+      previous?.attempts >= maxAttempts &&
+      previous.state !== 'decision'
+    ) {
       if (exhaust.run({ id, reviewer: reviewerId, now: now(), max: maxAttempts }).changes) {
         report('review_failed', {
           ticket: item.key,
@@ -395,6 +449,7 @@ export async function scanReviews({
       const attemptId = randomUUID();
       const acquired = claim.get({
         id,
+        requestedAttempt,
         reviewer: reviewerId,
         attemptId,
         revision,
@@ -460,19 +515,10 @@ export async function scanReviews({
           !decision.feedback.trim() ||
           decision.feedback.length > 16000
         )
-          throw new Error('Invalid review decision');
+          throw Object.assign(new Error('Invalid review decision'), { code: 'REVIEW_INVALID_DECISION' });
       } catch (error) {
-        observe(
-          'attempt_failed',
-          {
-            attempt_id: attemptId,
-            code:
-              typeof error?.code === 'string' && /^[A-Z0-9_]{1,80}$/.test(error.code)
-                ? error.code
-                : 'REVIEW_ERROR',
-          },
-          `${attemptId}:failed`,
-        );
+        const code = failureCodes.has(error?.code) ? error.code : 'REVIEW_ERROR';
+        observe('attempt_failed', { attempt_id: attemptId, code }, `${attemptId}:failed`);
         const admissionBusy = !providerStarted && error?.code === 'REVIEW_WATCHER_BUSY';
         const retryAt = admissionBusy
           ? now() + scanIntervalMs
@@ -481,14 +527,6 @@ export async function scanReviews({
               attempt < maxAttempts
             ? now() + scanIntervalMs * attempt
             : null;
-        await progress(
-          error?.code === 'REVIEW_EVIDENCE_INCOMPLETE' ? 'awaiting_human_action' : 'unable_to_dispatch',
-          error?.code === 'REVIEW_EVIDENCE_INCOMPLETE'
-            ? 'evidence_ambiguous'
-            : transientLaunchCodes.has(error?.code)
-              ? 'provider_unavailable'
-              : 'review_failed',
-        );
         if (
           !settle.run({
             id,
@@ -497,17 +535,26 @@ export async function scanReviews({
             state: 'failed',
             decision: null,
             retryAt,
-            failureCode: error?.code ?? 'REVIEW_ERROR',
+            failureCode: code,
             unspentAttempt: admissionBusy ? 1 : 0,
           }).changes
         )
           continue;
+        if (retryAt !== null) await progress('queued', 'pending');
+        else
+          await progress(
+            code === 'REVIEW_EVIDENCE_INCOMPLETE' ? 'awaiting_human_action' : 'unable_to_dispatch',
+            code === 'REVIEW_EVIDENCE_INCOMPLETE'
+              ? 'evidence_ambiguous'
+              : transientLaunchCodes.has(code)
+                ? 'provider_unavailable'
+                : 'review_failed',
+          );
         report('review_failed', {
           ticket: ticket.key,
           submission: submission.id,
           attempt,
-          code: error?.code ?? 'REVIEW_ERROR',
-          error: String(error?.message ?? error).slice(0, 500),
+          code,
           retryAt: retryAt === null ? null : new Date(retryAt).toISOString(),
         });
         continue;
@@ -872,6 +919,16 @@ export async function modelReview(
       const error = { message: 'Review request was rate-limited.', code: 'RATE_LIMITED' };
       // A follow-up failure may follow paid work; never relaunch that review automatically.
       if (response.status === 429 && rounds === 0) throw new ReviewLaunchError(error);
+      if (
+        rounds === 0 &&
+        [502, 503, 504].includes(response.status) &&
+        failure?.usage == null &&
+        !failure?.output
+      )
+        throw new ReviewLaunchError({
+          message: 'Review provider unavailable.',
+          code: 'PROVIDER_UNAVAILABLE',
+        });
       throw new Error(`Review service returned HTTP ${response.status}.`);
     }
     const data = await response.json();

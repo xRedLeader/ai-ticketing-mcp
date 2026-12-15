@@ -43,18 +43,18 @@ Use the [execution companion](execution-companion.md) to configure registered sc
 
 ## Tools
 
-| Group                      | Tools                                                                                                                                        |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| Projects                   | `project_list`, `project_get`, `project_create`, `project_update`, `project_dispatcher_preview`, `project_dispatcher_register`, `member_set` |
-| Research                   | `spike_schedule`, `spike_list`, `spike_get`, `spike_claim`, `spike_complete`                                                                 |
-| Ideas                      | `idea_create`, `idea_list`, `idea_get`, `idea_update`, `idea_triage`                                                                         |
-| Tickets                    | `tickets_create`, `ticket_list`, `ticket_get`, `ticket_update`, `ticket_transition`, `ticket_link`, `ticket_history`                         |
-| Coordination               | `work_next`, `work_claim`, `work_heartbeat`, `work_release`, `ticket_checkpoint`                                                             |
-| Registered execution       | `run_submit`, `run_wait`, `run_get`, `run_cancel`, `artifact_read`, `run_timeline`                                                           |
-| Collaboration and evidence | `ticket_note`, `ticket_submit`, `ticket_review`                                                                                              |
-| Retrieval                  | `ticket_context`, `search`, `knowledge_get`, `knowledge_write`, `checkpoint_get`                                                             |
-| Changes                    | `changes_since`                                                                                                                              |
-| Milestones                 | `milestone_create`, `milestone_update`, `milestone_complete`, `ticket_milestone_set`, `milestone_list`, `milestone_get`                      |
+| Group                      | Tools                                                                                                                                                        |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Projects                   | `project_list`, `project_get`, `project_create`, `project_update`, `project_dispatcher_preview`, `project_dispatcher_register`, `review_retry`, `member_set` |
+| Research                   | `spike_schedule`, `spike_list`, `spike_get`, `spike_claim`, `spike_complete`                                                                                 |
+| Ideas                      | `idea_create`, `idea_list`, `idea_get`, `idea_update`, `idea_triage`                                                                                         |
+| Tickets                    | `tickets_create`, `ticket_list`, `ticket_get`, `ticket_update`, `ticket_transition`, `ticket_link`, `ticket_history`                                         |
+| Coordination               | `work_next`, `work_claim`, `work_heartbeat`, `work_release`, `ticket_checkpoint`                                                                             |
+| Registered execution       | `run_submit`, `run_wait`, `run_get`, `run_cancel`, `artifact_read`, `run_timeline`                                                                           |
+| Collaboration and evidence | `ticket_note`, `ticket_submit`, `ticket_review`                                                                                                              |
+| Retrieval                  | `ticket_context`, `search`, `knowledge_get`, `knowledge_write`, `checkpoint_get`                                                                             |
+| Changes                    | `changes_since`                                                                                                                                              |
+| Milestones                 | `milestone_create`, `milestone_update`, `milestone_complete`, `ticket_milestone_set`, `milestone_list`, `milestone_get`                                      |
 
 `idea_create` captures `title`, `problem`, `proposal` (the possible improvement), and `why`. Contributors and admins can submit, edit, and triage. Use `idea_update` with the idea ID, expected revision, idempotency key, and changed text fields. Edits preserve the disposition and promotion links. Promoted ideas are immutable; all project members can read. Planner and full profiles expose idea tools without changing these permissions. Ideas are separate from delivery tickets and never enter `work_next` or `work_claim`.
 
@@ -79,6 +79,8 @@ The ticket reviewer decides whether the submitted evidence satisfies each curren
 `ticket_get` and full `ticket_context` expose [submission review progress](review-progress.md): the exact submission/requirements revision, phase, last progress time and next actor or recovery operation. Host heartbeats do not imply ticket progress; recorded reviews take precedence over dispatcher diagnostics.
 
 Shared automatic review requires [explicit authority and provider/evidence consent](review-consent.md). Use `project_dispatcher_preview` to inspect pending counts and choose future-only or backlog scope, then apply its token through project creation/update or `project_dispatcher_register`. A shared advisory reviewer recommends a decision. Human policy requires human sign-off. Read `project_get.review_dispatch` for shared consent and host health, and `project_get.review_route` for the observed watcher's authority. A legacy standalone advisory reviewer can still request changes on an independent-policy project. Revocation cannot recall already-sent evidence. [Host configuration and enrollment](operations.md#enroll-projects-on-a-shared-review-host).
+
+When `ticket_get.review_progress.retry_fingerprint` is present, a project admin can [retry that failed binding review](review-progress.md#retry-a-failed-binding-review) through `profile_tool` with `full.review_retry`. The registered verifier still makes the decision.
 
 New independent projects (the default policy) require `reviewer_actor_id` for a registered identity. `project_create` grants it verifier access unless it already owns the project. When enabling independent review with `project_update`, grant and select a verifier or admin first. Select a replacement before removing the selected reviewer's access. Existing independent projects without a selection and old idempotent receipts remain valid. The local dispatcher requires the assigned agent to have verifier or admin access. [Dispatcher setup](operations.md#automatic-local-independent-review)
 

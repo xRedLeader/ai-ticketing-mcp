@@ -372,6 +372,22 @@ it('bounds evidence calls and rounds, and never retries an accepted review after
     f.run(async () => new Response(null, { status: 429 })),
     ReviewLaunchError,
   );
+  await assert.rejects(
+    f.run(async () => new Response(null, { status: 503 })),
+    { code: 'PROVIDER_UNAVAILABLE' },
+  );
+  await assert.rejects(
+    f.run(async () => Response.json({ usage: { input_tokens: 10 } }, { status: 503 })),
+    /HTTP 503/,
+  );
+  requests = 0;
+  await assert.rejects(
+    f.run(async () =>
+      ++requests === 1 ? completed([callOutput(hash(hex))]) : new Response(null, { status: 503 }),
+    ),
+    /HTTP 503/,
+  );
+  assert.equal(requests, 2);
 });
 
 it('bounds stateless history and rejects repeated call ids across follow-ups', async (t) => {

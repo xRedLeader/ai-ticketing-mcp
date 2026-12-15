@@ -166,6 +166,36 @@ it('classifies only complete native HTTP 429 failures and redacts provider diagn
     );
 });
 
+it('retries only unambiguous transient gateway failures and reports content-free validation codes', async () => {
+  const invoke = (events: unknown[]) =>
+    codexReview(config, 'review', 'private-sentinel', async () => ({
+      stdout: events.map((e) => JSON.stringify(e)).join('\n'),
+    }));
+  for (const status of ['502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout']) {
+    const text = 'exceeded retry limit, last status: ' + status;
+    const failure = { type: 'turn.failed', error: { message: text } };
+    await assert.rejects(invoke([start, { type: 'error', message: text }, failure]), {
+      code: 'PROVIDER_UNAVAILABLE',
+    });
+    for (const events of [
+      [start, message, failure],
+      [start, { ...failure, usage: { input_tokens: 21 } }],
+      [start, { ...failure, error: { message: text + ' private-sentinel' } }],
+    ]) {
+      await assert.rejects(invoke(events), { code: 'CODEX_TURN_SEQUENCE' });
+    }
+  }
+  await assert.rejects(invoke([start, end]), { code: 'CODEX_MESSAGE_COUNT' });
+  await assert.rejects(
+    invoke([start, { type: 'item.completed', item: { type: 'command_execution' } }, message, end]),
+    { code: 'CODEX_UNEXPECTED_EVENT' },
+  );
+  await assert.rejects(
+    invoke([start, { ...message, item: { type: 'agent_message', text: 'private-sentinel' } }, end]),
+    { code: 'CODEX_DECISION_JSON' },
+  );
+});
+
 it('retries native nonzero HTTP 429 exits within the durable budget and leaves ambiguous exits terminal', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'review-codex-retry-'));
   const db = openLedger(join(directory, 'ledger.sqlite'));
