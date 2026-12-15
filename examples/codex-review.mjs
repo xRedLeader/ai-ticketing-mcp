@@ -18,7 +18,7 @@ const startupEvent = (event, index) =>
     event.item?.type === 'error' &&
     event.item.message === disabledHostNotice);
 
-function transientFailure(stdout) {
+function providerFailure(stdout) {
   try {
     const events = stdout
       .trim()
@@ -40,18 +40,21 @@ function transientFailure(stdout) {
       events.slice(0, start).every(startupEvent) &&
       events.slice(start + 1, -1).every((event) => event.type === 'error' && event.message === message)
     ) {
-      if (status[1].startsWith('429'))
+      // A gateway can fail after accepting the work. Only retry an explicit rate rejection.
+      if (
+        status[1].startsWith('429') &&
+        Object.keys(failure).every((key) => ['type', 'error'].includes(key)) &&
+        Object.keys(failure.error).every((key) => key === 'message')
+      )
         return new ReviewLaunchError({
           message: 'Review request was rate-limited.',
           code: 'RATE_LIMITED',
           reviewUsage: codexUsage(stdout),
         });
-      if (failure.usage == null)
-        return new ReviewLaunchError({
-          message: 'Review provider unavailable.',
-          code: 'PROVIDER_UNAVAILABLE',
-          reviewUsage: codexUsage(stdout),
-        });
+      return Object.assign(new Error('Provider acceptance is unknown. Inspect before retrying.'), {
+        code: 'REVIEW_ACCEPTANCE_UNKNOWN',
+        reviewUsage: codexUsage(stdout),
+      });
     }
   } catch {
     return false;
@@ -102,8 +105,8 @@ export function runCodex(binary, args, cwd, input) {
         }
         const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
         if (!bounded && Number.isInteger(error.code) && input !== undefined && inputDelivered) {
-          const transient = transientFailure(stdout);
-          if (transient) return reject(transient);
+          const provider = providerFailure(stdout);
+          if (provider) return reject(provider);
         }
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
@@ -235,8 +238,8 @@ export async function codexReview(config, instructions, input, invoke = runCodex
       throw error;
     }
     config.observeReview?.('provider_usage', { usage: codexUsage(stdout) });
-    const transient = transientFailure(stdout);
-    if (transient) throw transient;
+    const provider = providerFailure(stdout);
+    if (provider) throw provider;
     let code = 'CODEX_INVALID_STREAM';
     try {
       const events = stdout

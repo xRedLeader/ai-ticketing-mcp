@@ -166,7 +166,7 @@ it('classifies only complete native HTTP 429 failures and redacts provider diagn
     );
 });
 
-it('retries only unambiguous transient gateway failures and reports content-free validation codes', async () => {
+it('parks gateway failures and acknowledged rate limits and reports content-free validation codes', async () => {
   const invoke = (events: unknown[]) =>
     codexReview(config, 'review', 'private-sentinel', async () => ({
       stdout: events.map((e) => JSON.stringify(e)).join('\n'),
@@ -174,17 +174,25 @@ it('retries only unambiguous transient gateway failures and reports content-free
   for (const status of ['502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout']) {
     const text = 'exceeded retry limit, last status: ' + status;
     const failure = { type: 'turn.failed', error: { message: text } };
-    await assert.rejects(invoke([start, { type: 'error', message: text }, failure]), {
-      code: 'PROVIDER_UNAVAILABLE',
-    });
+    for (const terminal of [
+      failure,
+      { ...failure, usage: { input_tokens: 21 } },
+      { ...failure, response_id: 'resp_1' },
+    ])
+      await assert.rejects(
+        invoke([start, { type: 'error', message: text }, terminal]),
+        (error: any) => !(error instanceof ReviewLaunchError) && error.code === 'REVIEW_ACCEPTANCE_UNKNOWN',
+      );
     for (const events of [
       [start, message, failure],
-      [start, { ...failure, usage: { input_tokens: 21 } }],
       [start, { ...failure, error: { message: text + ' private-sentinel' } }],
     ]) {
       await assert.rejects(invoke(events), { code: 'CODEX_TURN_SEQUENCE' });
     }
   }
+  await assert.rejects(invoke([start, { ...rateLimitFailure, response_id: 'resp_1' }]), {
+    code: 'REVIEW_ACCEPTANCE_UNKNOWN',
+  });
   await assert.rejects(invoke([start, end]), { code: 'CODEX_MESSAGE_COUNT' });
   await assert.rejects(
     invoke([start, { type: 'item.completed', item: { type: 'command_execution' } }, message, end]),

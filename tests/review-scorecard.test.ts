@@ -316,7 +316,7 @@ it('retains reported Responses usage on a failed provider boundary without retai
             { status: 429 },
           ),
       ),
-      (error: any) => error.code === 'RATE_LIMITED',
+      (error: any) => error.code === 'REVIEW_ACCEPTANCE_UNKNOWN',
     );
     assert.deepEqual(observations, [
       { type: 'provider_started', data: { transport: 'openai-responses' } },

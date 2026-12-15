@@ -239,6 +239,17 @@ export function registerReviewProgressContractTests(name: string, factory: () =>
       await assert.rejects(retry(), denied);
       await p.publish({ state: 'unable_to_dispatch', reason: 'review_failed', lease_expires_at: null });
       const failed = await p.read();
+      assert.equal(
+        await p.publish({
+          attempt_id: randomUUID(),
+          replaces_attempt_id: randomUUID(),
+          lease_expires_at: null,
+          state: 'unable_to_dispatch',
+          reason: 'review_failed',
+        }),
+        false,
+        'a stale repair cannot replace a different attempt',
+      );
       assert.ok(!JSON.stringify(failed).includes(p.observation.attempt_id!));
       request.retry_fingerprint = failed.retry_fingerprint;
       for (const actor of [f.worker, f.other])
@@ -358,7 +369,16 @@ export function registerReviewProgressContractTests(name: string, factory: () =>
       assert.equal(await p.publish({ begin_attempt: true }), true);
       const replacement = randomUUID();
       assert.equal(await p.publish({ attempt_id: replacement, begin_attempt: true }), false);
+      const repair = {
+        attempt_id: replacement,
+        replaces_attempt_id: p.observation.attempt_id,
+        state: 'unable_to_dispatch',
+        reason: 'review_failed',
+        lease_expires_at: null,
+      } as const;
+      assert.equal(await p.publish(repair), false, 'reconciliation cannot displace a live lease');
       await p.publish({ state: 'queued', reason: 'verdict_saved', decision: 'approve' });
+      assert.equal(await p.publish(repair), false, 'a saved verdict takes precedence');
       assert.equal(await p.publish(), false, 'late reviewing pulse cannot replace a saved verdict');
       await f.call(f.worker.id, 'ticket_note', {
         ticket_id: p.ticket.id,
@@ -366,6 +386,7 @@ export function registerReviewProgressContractTests(name: string, factory: () =>
       });
       const changed = await p.read();
       assert.equal(changed.reason, 'revision_changed');
+      assert.equal(await p.publish(repair), false, 'the ticket revision still fences reconciliation');
       assert.equal(changed.decision, undefined);
       assert.equal(await p.publish({ state: 'queued', reason: 'verdict_saved', decision: 'approve' }), false);
       const newer = { ...p.watcher, instance_id: randomUUID() };

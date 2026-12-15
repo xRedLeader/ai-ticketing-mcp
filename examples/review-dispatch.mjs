@@ -34,7 +34,6 @@ const transientLaunchCodes = new Set([
   'ENFILE',
   'ETXTBSY',
   'RATE_LIMITED',
-  'PROVIDER_UNAVAILABLE',
   'REVIEW_WATCHER_BUSY',
 ]);
 const failureCodes = new Set([
@@ -42,6 +41,7 @@ const failureCodes = new Set([
   'REVIEW_DISPATCH_REVOKED',
   'REVIEW_EVIDENCE_INCOMPLETE',
   'REVIEW_INVALID_DECISION',
+  'REVIEW_ACCEPTANCE_UNKNOWN',
   'CODEX_STDIN',
   'CODEX_EXIT',
   'CODEX_TIMEOUT',
@@ -235,7 +235,7 @@ export async function scanReviews({
     const progress = async (state, reason, fields = {}) => {
       if (!watcherInstanceId || !app.storage?.observeReviewProgress) return true;
       try {
-        return await app.storage.observeReviewProgress({
+        const observation = {
           project_id: projectId,
           ticket_id: item.id,
           submission_id: submission.id,
@@ -255,6 +255,26 @@ export async function scanReviews({
           review_id: null,
           evidence_offset: null,
           ...fields,
+        };
+        const accepted = await app.storage.observeReviewProgress(observation);
+        if (accepted || !progressAttempt || state === 'reviewing' || !app.storage.reviewProgress)
+          return accepted;
+        // The start observation can be lost. Reconcile only a settled, still-current ledger attempt.
+        const prior = await app.storage.reviewProgress(projectId, item.id);
+        const settled = lookup.get({ id: submission.id, now: now() });
+        if (
+          !prior ||
+          prior.attempt_id === progressAttempt ||
+          settled?.attempt_id !== progressAttempt ||
+          settled.state === 'started' ||
+          settled.reviewer_id !== reviewerId ||
+          settled.enrollment_generation !== enrollmentGeneration ||
+          settled.binding_revision !== (bindingReviews ? item.revision : null)
+        )
+          return false;
+        return await app.storage.observeReviewProgress({
+          ...observation,
+          replaces_attempt_id: prior.attempt_id,
         });
       } catch {
         report('review_progress_unavailable', { submission: submission.id });
@@ -916,19 +936,23 @@ export async function modelReview(
     if (!response.ok) {
       const failure = await response.json().catch(() => null);
       observe('provider_usage', { ...requestFields, usage: responsesUsage(failure) });
-      const error = { message: 'Review request was rate-limited.', code: 'RATE_LIMITED' };
-      // A follow-up failure may follow paid work; never relaunch that review automatically.
-      if (response.status === 429 && rounds === 0) throw new ReviewLaunchError(error);
+      // A missing output or usage count cannot prove a gateway rejected the request before acceptance.
       if (
         rounds === 0 &&
-        [502, 503, 504].includes(response.status) &&
-        failure?.usage == null &&
-        !failure?.output
+        response.status === 429 &&
+        failure?.error &&
+        Object.keys(failure).length === 1 &&
+        (failure.error.type === 'rate_limit_error' || failure.error.code === 'rate_limit_exceeded') &&
+        Object.keys(failure.error).every((key) => ['type', 'code', 'message', 'param'].includes(key))
       )
-        throw new ReviewLaunchError({
-          message: 'Review provider unavailable.',
-          code: 'PROVIDER_UNAVAILABLE',
-        });
+        throw new ReviewLaunchError({ message: 'Review request was rate-limited.', code: 'RATE_LIMITED' });
+      if ([429, 502, 503, 504].includes(response.status))
+        throw Object.assign(
+          new Error(`Review service returned HTTP ${response.status}. Inspect before retrying.`),
+          {
+            code: 'REVIEW_ACCEPTANCE_UNKNOWN',
+          },
+        );
       throw new Error(`Review service returned HTTP ${response.status}.`);
     }
     const data = await response.json();

@@ -2,7 +2,7 @@
 
 ## Retry a failed binding review
 
-After correcting a failure, read `ticket_get` again. For a current failed attempt on a shared binding route, copy `ticket.revision`, `review_progress.submission_id` and `review_progress.retry_fingerprint`. A project administrator with write scope can call `review_retry` in the full profile. On the default connection call `profile_tool` with the following input, substituting the current values and a new idempotency key.
+After correcting a failure, read `ticket_get` again. If the host reports `REVIEW_ACCEPTANCE_UNKNOWN`, confirm whether the provider already accepted the request before retrying. A gateway timeout can leave a review running. For a current failed attempt on a shared binding route, copy `ticket.revision`, `review_progress.submission_id` and `review_progress.retry_fingerprint`. A project administrator with write scope can call `review_retry` in the full profile. On the default connection call `profile_tool` with the following input, substituting the current values and a new idempotency key.
 
 ```json
 {

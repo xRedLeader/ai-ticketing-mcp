@@ -567,13 +567,62 @@ it('consumes an operator retry once after restart and keeps the original submiss
   assert.equal((await s.f.read(p.ticket.id)).ticket.status, 'done');
 });
 
+it('reconciles a settled retry after its start and first failure observations were lost', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const p = await s.submit(s.f);
+  let drop = 0;
+  s.dependencies.createRuntime = (env) => {
+    const app = createRuntime(env);
+    const write = app.storage.observeReviewProgress!.bind(app.storage);
+    app.storage.observeReviewProgress = async (observation) => {
+      if (drop > 0) {
+        drop--;
+        throw new Error('simulated progress outage');
+      }
+      return write(observation);
+    };
+    return app;
+  };
+  s.onReview(async () => ({ decision: 'invalid', feedback: 'Rejected schema' }));
+  const host = await s.host();
+  await host.runOnce();
+  const initial = await s.f.read(p.ticket.id);
+  const retry = (retry_fingerprint: string) =>
+    s.f.call(s.f.admin.id, 'review_retry', {
+      ticket_id: p.ticket.id,
+      submission_id: p.submission.id,
+      expected_revision: initial.ticket.revision,
+      retry_fingerprint,
+    });
+  const original = initial.review_progress.retry_fingerprint;
+  await retry(original);
+  for (const losses of [2, 1]) {
+    drop = losses;
+    await host.runOnce();
+    if (losses === 2) await host.runOnce();
+    const failed = (await s.f.read(p.ticket.id)).review_progress;
+    assert.equal(failed.state, 'unable_to_dispatch');
+    assert.equal(failed.reason, 'review_failed');
+    assert.ok(failed.retry_fingerprint);
+    assert.notEqual(failed.retry_fingerprint, original);
+    await assert.rejects(retry(original), { code: 'REVIEW_RETRY_UNAVAILABLE' });
+    await retry(failed.retry_fingerprint);
+  }
+  assert.equal(s.launches(), 3);
+  s.onReview(async () => {});
+  await host.runOnce();
+  assert.equal(s.launches(), 4);
+  assert.equal((await s.f.read(p.ticket.id)).ticket.status, 'done');
+});
+
 it('caps automatic provider retries and lets one operator request recover an exhausted attempt', async (t) => {
   const s = await setup(t);
   await s.enroll(s.f);
   const p = await s.submit(s.f);
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   s.onReview(async () => {
-    throw new ReviewLaunchError({ code: 'PROVIDER_UNAVAILABLE', message: 'private-sentinel' });
+    throw new ReviewLaunchError({ code: 'RATE_LIMITED', message: 'private-sentinel' });
   });
   const host = await s.host();
   await host.runOnce();

@@ -179,39 +179,68 @@ it('rechecks authorization before every follow-up and stops before sending revok
   assert.equal(requests, 1);
 });
 
+function dispatcherApp(f: Awaited<ReturnType<typeof fixture>>) {
+  const ticket = {
+    ...f.packet.detail.ticket,
+    id: 'ticket',
+    key: 'TEST-1',
+    status: 'in_review',
+    revision: 2,
+    requirements_revision: 1,
+  };
+  const submission = {
+    ...f.packet.submission,
+    id: 'submission',
+    actor_id: 'worker',
+    requirements_revision: 1,
+  };
+  return {
+    async execute(_actor: string, name: string) {
+      if (name === 'project_get')
+        return {
+          project: { policy: 'independent', reviewer_actor_id: 'reviewer' },
+          members: [{ actor_id: 'reviewer', kind: 'agent', role: 'verifier' }],
+        };
+      if (name === 'ticket_list') return { tickets: [ticket] };
+      if (name === 'ticket_history') return { items: [submission] };
+      if (name === 'ticket_get') return { ...f.packet.detail, ticket };
+      assert.fail('Unexpected mutation: ' + name);
+    },
+  };
+}
+
+it('never relaunches a gateway timeout with an acknowledged response and no usage', async (t) => {
+  const f = await fixture(t);
+  const db = openLedger(':memory:');
+  t.after(() => db.close());
+  const app = dispatcherApp(f);
+  let requests = 0;
+  for (const time of [1000, 61000, 121000]) {
+    await scanReviews({
+      app,
+      db,
+      projectId: 'project',
+      reviewerId: 'reviewer',
+      now: () => time,
+      review: (request: any) =>
+        modelReview(f.config, request, async () => {
+          requests++;
+          return Response.json({ id: 'resp_acknowledged', status: 'in_progress' }, { status: 504 });
+        }),
+    });
+  }
+  assert.equal(requests, 1);
+  const row = db.prepare('SELECT retry_at_ms, failure_code FROM review_dispatch').get();
+  assert.equal(row.retry_at_ms, null);
+  assert.equal(row.failure_code, 'REVIEW_ACCEPTANCE_UNKNOWN');
+});
+
 it('retains distinct follow-up usage in the dispatcher ledger and scorecard, including failed reads', async (t) => {
   const f = await fixture(t);
   for (const failFollowUp of [false, true]) {
     const db = openLedger(':memory:');
     try {
-      const ticket = {
-        ...f.packet.detail.ticket,
-        id: 'ticket',
-        key: 'TEST-1',
-        status: 'in_review',
-        revision: 2,
-        requirements_revision: 1,
-      };
-      const submission = {
-        ...f.packet.submission,
-        id: 'submission',
-        actor_id: 'worker',
-        requirements_revision: 1,
-      };
-      const detail = { ...f.packet.detail, ticket };
-      const app = {
-        async execute(_actor: string, name: string) {
-          if (name === 'project_get')
-            return {
-              project: { policy: 'independent', reviewer_actor_id: 'reviewer' },
-              members: [{ actor_id: 'reviewer', kind: 'agent', role: 'verifier' }],
-            };
-          if (name === 'ticket_list') return { tickets: [ticket] };
-          if (name === 'ticket_history') return { items: [submission] };
-          if (name === 'ticket_get') return detail;
-          assert.fail(`Unexpected write: ${name}`);
-        },
-      };
+      const app = dispatcherApp(f);
       let requests = 0;
       await scanReviews({
         app,
@@ -369,12 +398,27 @@ it('bounds evidence calls and rounds, and never retries an accepted review after
   );
   assert.equal(requests, 2);
   await assert.rejects(
-    f.run(async () => new Response(null, { status: 429 })),
+    f.run(async () => Response.json({ error: { type: 'rate_limit_error' } }, { status: 429 })),
     ReviewLaunchError,
   );
+  for (const status of [429, 502, 503, 504]) {
+    await assert.rejects(
+      f.run(async () => new Response(null, { status })),
+      { code: 'REVIEW_ACCEPTANCE_UNKNOWN' },
+    );
+    await assert.rejects(
+      f.run(async () => new Response('upstream timeout', { status })),
+      { code: 'REVIEW_ACCEPTANCE_UNKNOWN' },
+    );
+  }
   await assert.rejects(
-    f.run(async () => new Response(null, { status: 503 })),
-    { code: 'PROVIDER_UNAVAILABLE' },
+    f.run(async () =>
+      Response.json(
+        { id: 'resp_ack', status: 'in_progress', error: { type: 'rate_limit_error' } },
+        { status: 429 },
+      ),
+    ),
+    { code: 'REVIEW_ACCEPTANCE_UNKNOWN' },
   );
   await assert.rejects(
     f.run(async () => Response.json({ usage: { input_tokens: 10 } }, { status: 503 })),

@@ -183,7 +183,11 @@ export interface ReviewProgressRecord {
   review_id: string | null;
   evidence_offset: number | null;
 }
-export type ReviewProgressObservation = ReviewProgressRecord & { begin_attempt?: boolean };
+export type ReviewProgressObservation = ReviewProgressRecord & {
+  begin_attempt?: boolean;
+  /** Compare-and-set a missed attempt transition after the dispatcher verifies its settled ledger row. */
+  replaces_attempt_id?: string | null;
+};
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
   id: string;
