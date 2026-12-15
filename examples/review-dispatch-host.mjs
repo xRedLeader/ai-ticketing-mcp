@@ -533,6 +533,13 @@ export async function createReviewHost(input, dependencies = {}) {
                   project: enrollment.project_id,
                   ticket: data.ticket,
                   ...(code ? { code } : {}),
+                  ...(event === 'review_failed'
+                    ? {
+                        failure_code: data.code,
+                        attempt: data.attempt,
+                        retry_at: data.retryAt,
+                      }
+                    : {}),
                 });
               },
             });

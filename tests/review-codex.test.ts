@@ -166,6 +166,44 @@ it('classifies only complete native HTTP 429 failures and redacts provider diagn
     );
 });
 
+it('parks gateway failures and acknowledged rate limits and reports content-free validation codes', async () => {
+  const invoke = (events: unknown[]) =>
+    codexReview(config, 'review', 'private-sentinel', async () => ({
+      stdout: events.map((e) => JSON.stringify(e)).join('\n'),
+    }));
+  for (const status of ['502 Bad Gateway', '503 Service Unavailable', '504 Gateway Timeout']) {
+    const text = 'exceeded retry limit, last status: ' + status;
+    const failure = { type: 'turn.failed', error: { message: text } };
+    for (const terminal of [
+      failure,
+      { ...failure, usage: { input_tokens: 21 } },
+      { ...failure, response_id: 'resp_1' },
+    ])
+      await assert.rejects(
+        invoke([start, { type: 'error', message: text }, terminal]),
+        (error: any) => !(error instanceof ReviewLaunchError) && error.code === 'REVIEW_ACCEPTANCE_UNKNOWN',
+      );
+    for (const events of [
+      [start, message, failure],
+      [start, { ...failure, error: { message: text + ' private-sentinel' } }],
+    ]) {
+      await assert.rejects(invoke(events), { code: 'CODEX_TURN_SEQUENCE' });
+    }
+  }
+  await assert.rejects(invoke([start, { ...rateLimitFailure, response_id: 'resp_1' }]), {
+    code: 'REVIEW_ACCEPTANCE_UNKNOWN',
+  });
+  await assert.rejects(invoke([start, end]), { code: 'CODEX_MESSAGE_COUNT' });
+  await assert.rejects(
+    invoke([start, { type: 'item.completed', item: { type: 'command_execution' } }, message, end]),
+    { code: 'CODEX_UNEXPECTED_EVENT' },
+  );
+  await assert.rejects(
+    invoke([start, { ...message, item: { type: 'agent_message', text: 'private-sentinel' } }, end]),
+    { code: 'CODEX_DECISION_JSON' },
+  );
+});
+
 it('retries native nonzero HTTP 429 exits within the durable budget and leaves ambiguous exits terminal', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'review-codex-retry-'));
   const db = openLedger(join(directory, 'ledger.sqlite'));

@@ -1,5 +1,29 @@
 # Submission review progress
 
+## Retry a failed binding review
+
+After correcting a failure, read `ticket_get` again. If the host reports `REVIEW_ACCEPTANCE_UNKNOWN`, confirm whether the provider already accepted the request before retrying. A gateway timeout can leave a review running. For a current failed attempt on a shared binding route, copy `ticket.revision`, `review_progress.submission_id` and `review_progress.retry_fingerprint`. A project administrator with write scope can call `review_retry` in the full profile. On the default connection call `profile_tool` with the following input, substituting the current values and a new idempotency key.
+
+```json
+{
+  "name": "full.review_retry",
+  "args": {
+    "project_id": "74ae1890-5323-43b3-b638-6da586d4073a",
+    "ticket_id": "DEMO-42",
+    "submission_id": "6ef21a50-a011-4398-a7fa-c132ea12db16",
+    "expected_revision": 7,
+    "retry_fingerprint": "bda843b90b9170ca0f132012317ee9ec66a74020c07609ee29b924f9a6529eae",
+    "idempotency_key": "demo-42-retry-1"
+  }
+}
+```
+
+This may spend provider tokens. An accepted request records a `review.retry_requested` event and returns `queued`. It preserves the ticket revision, evidence and reviewer. After an ambiguous response, repeat the identical request with the same key. On a conflict, read fresh progress. A fingerprint identifies one failed attempt. It expires when the attempt is replaced. One admin request allows one extra launch after the automatic budget is exhausted. It never resets that budget.
+
+The dispatcher checks the current route and submission before sending. A saved verdict follows the recording path without a new model call. Verify completion in `ticket_history` with `kind: "reviews"` and the matching submission ID. Standalone and advisory routes, missing evidence, active or scheduled attempts and completed reviews have no retry action.
+
+## Reading progress
+
 Project members can read `ticket_get.review_progress` and full `ticket_context.review_progress` for the latest submission at the ticket's current requirements revision. Self-review projects and tickets without a current submission omit it. The projection contains identifiers, fixed reason codes, timestamps and the actor role or operation that can advance the work. It contains no evidence, provider output, paths, private attempt identifiers or review feedback.
 
 ```json

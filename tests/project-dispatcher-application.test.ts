@@ -53,8 +53,10 @@ async function selectAgent(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 it('exposes dispatcher enrollment only in full profile and accepts aliases rather than commands', () => {
-  for (const [profile, operations] of Object.entries(profileOperations))
+  for (const [profile, operations] of Object.entries(profileOperations)) {
     assert.equal(operations.includes('project_dispatcher_register'), profile === 'full');
+    assert.equal(operations.includes('review_retry'), profile === 'full');
+  }
   const input = { project_id: randomUUID(), idempotency_key: randomUUID(), ...automatic };
   assert.equal(schemas.project_dispatcher_register.safeParse(input).success, true);
   for (const dispatch_target of ['', 'Local', '../review', 'review --unsafe', 'x'.repeat(65)])
@@ -86,7 +88,7 @@ it('publishes object schemas and enforces write scope through the MCP client', a
       await server.connect(back);
       await client.connect(front);
       const catalog = await client.listTools();
-      for (const name of ['project_create', 'project_dispatcher_register']) {
+      for (const name of ['project_create', 'project_dispatcher_register', 'review_retry']) {
         const tool = catalog.tools.find((tool) => tool.name === name)!;
         assert.equal(tool.inputSchema.type, 'object');
         assert.equal(tool.outputSchema?.type, 'object');
@@ -102,6 +104,18 @@ it('publishes object schemas and enforces write scope through the MCP client', a
       };
       const denied = await client.callTool(request);
       assert.equal((denied.structuredContent as any).error.code, 'INSUFFICIENT_SCOPE');
+      const deniedRetry = await client.callTool({
+        name: 'review_retry',
+        arguments: {
+          project_id: f.project.id,
+          ticket_id: randomUUID(),
+          submission_id: randomUUID(),
+          expected_revision: 1,
+          retry_fingerprint: 'f'.repeat(64),
+          idempotency_key: randomUUID(),
+        },
+      });
+      assert.equal((deniedRetry.structuredContent as any).error.code, 'INSUFFICIENT_SCOPE');
       assert.equal(await f.storage.reviewDispatch!(f.project.id), null);
       scopes.add('ticketing:write');
       const enrolled = await client.callTool(request);

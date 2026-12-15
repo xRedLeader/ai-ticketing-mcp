@@ -952,6 +952,13 @@ export const resultSchemas: Record<Operation, z.ZodType> = {
       created_at: true,
     }),
   }),
+  review_retry: z.strictObject({
+    ticket_id: id,
+    ticket_revision: z.number().int().positive(),
+    submission_id: id,
+    retry_fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    state: z.literal('queued'),
+  }),
   ticket_review: z.object({
     ticket: ticketReceipt,
     review: review.pick({

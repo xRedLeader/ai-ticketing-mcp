@@ -216,6 +216,87 @@ export function registerReviewProgressContractTests(name: string, factory: () =>
         /private evidence sentinel|private provider output/,
       );
     }));
+  it(`${name}: only admins can queue one retry of an exact failed attempt without changing its revision`, () =>
+    check(async (f) => {
+      const p = await pending(f);
+      const request = {
+        ticket_id: p.ticket.id,
+        submission_id: p.submission.id,
+        expected_revision: p.observation.ticket_revision,
+        retry_fingerprint: 'f'.repeat(64),
+      };
+      const retry = (changes = {}, actor = f.admin.id) =>
+        f.call(actor, 'review_retry', { ...request, ...changes });
+      const denied = hasCode('REVIEW_RETRY_UNAVAILABLE');
+      await p.publish({ begin_attempt: true });
+      await assert.rejects(retry(), denied);
+      await p.publish({
+        state: 'unable_to_dispatch',
+        reason: 'recording_failed',
+        decision: 'approve',
+        lease_expires_at: null,
+      });
+      await assert.rejects(retry(), denied);
+      await p.publish({ state: 'unable_to_dispatch', reason: 'review_failed', lease_expires_at: null });
+      const failed = await p.read();
+      assert.equal(
+        await p.publish({
+          attempt_id: randomUUID(),
+          replaces_attempt_id: randomUUID(),
+          lease_expires_at: null,
+          state: 'unable_to_dispatch',
+          reason: 'review_failed',
+        }),
+        false,
+        'a stale repair cannot replace a different attempt',
+      );
+      assert.ok(!JSON.stringify(failed).includes(p.observation.attempt_id!));
+      request.retry_fingerprint = failed.retry_fingerprint;
+      for (const actor of [f.worker, f.other])
+        await assert.rejects(retry({}, actor.id), hasCode('FORBIDDEN'));
+      await assert.rejects(
+        retry({ expected_revision: request.expected_revision + 1 }),
+        hasCode('VERSION_CONFLICT'),
+      );
+      await assert.rejects(retry({ submission_id: randomUUID() }), denied);
+      await assert.rejects(retry({ retry_fingerprint: '0'.repeat(64) }), denied);
+      const keys = [randomUUID(), randomUUID()];
+      const results = await Promise.allSettled(keys.map((idempotency_key) => retry({ idempotency_key })));
+      const win = results.findIndex((r) => r.status === 'fulfilled');
+      assert.ok(win >= 0);
+      assert.equal(results[1 - win]?.status, 'rejected');
+      const receipt = await retry({ idempotency_key: keys[win] });
+      assert.deepEqual(receipt, {
+        ticket_id: p.ticket.id,
+        submission_id: p.submission.id,
+        ticket_revision: request.expected_revision,
+        retry_fingerprint: request.retry_fingerprint,
+        state: 'queued',
+      });
+      assert.equal((await p.read()).state, 'queued');
+      assert.equal((await f.read(p.ticket.id)).ticket.revision, request.expected_revision);
+      assert.equal(
+        (
+          await f.storage.find('events', {
+            where: { project_id: f.project.id, entity_id: p.ticket.id, type: 'review.retry_requested' },
+          })
+        ).length,
+        1,
+      );
+      const next = randomUUID();
+      await p.publish({ attempt_id: next, begin_attempt: true });
+      await p.publish({
+        attempt_id: next,
+        state: 'unable_to_dispatch',
+        reason: 'review_failed',
+        lease_expires_at: null,
+      });
+      await assert.rejects(retry(), denied);
+      const second = (await p.read()).retry_fingerprint;
+      assert.notEqual(second, request.retry_fingerprint);
+      await f.call(f.admin.id, 'project_dispatcher_register', { review_dispatch: 'manual' });
+      await assert.rejects(retry({ retry_fingerprint: second }), denied);
+    }));
   it(`${name}: human advisory decisions require human sign-off and omit provider feedback`, () =>
     check(async (f) => {
       const p = await pending(f);
@@ -288,7 +369,16 @@ export function registerReviewProgressContractTests(name: string, factory: () =>
       assert.equal(await p.publish({ begin_attempt: true }), true);
       const replacement = randomUUID();
       assert.equal(await p.publish({ attempt_id: replacement, begin_attempt: true }), false);
+      const repair = {
+        attempt_id: replacement,
+        replaces_attempt_id: p.observation.attempt_id,
+        state: 'unable_to_dispatch',
+        reason: 'review_failed',
+        lease_expires_at: null,
+      } as const;
+      assert.equal(await p.publish(repair), false, 'reconciliation cannot displace a live lease');
       await p.publish({ state: 'queued', reason: 'verdict_saved', decision: 'approve' });
+      assert.equal(await p.publish(repair), false, 'a saved verdict takes precedence');
       assert.equal(await p.publish(), false, 'late reviewing pulse cannot replace a saved verdict');
       await f.call(f.worker.id, 'ticket_note', {
         ticket_id: p.ticket.id,
@@ -296,6 +386,7 @@ export function registerReviewProgressContractTests(name: string, factory: () =>
       });
       const changed = await p.read();
       assert.equal(changed.reason, 'revision_changed');
+      assert.equal(await p.publish(repair), false, 'the ticket revision still fences reconciliation');
       assert.equal(changed.decision, undefined);
       assert.equal(await p.publish({ state: 'queued', reason: 'verdict_saved', decision: 'approve' }), false);
       const newer = { ...p.watcher, instance_id: randomUUID() };

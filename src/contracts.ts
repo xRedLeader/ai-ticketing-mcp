@@ -138,6 +138,7 @@ export type ReviewProgressReason =
   | 'record_unconfirmed'
   | 'progress_unavailable';
 export interface ReviewProgress {
+  retry_fingerprint?: string;
   submission_id: string;
   requirements_revision: number;
   state: 'queued' | 'reviewing' | 'awaiting_human_action' | 'unable_to_dispatch' | 'recorded' | 'unknown';
@@ -182,7 +183,11 @@ export interface ReviewProgressRecord {
   review_id: string | null;
   evidence_offset: number | null;
 }
-export type ReviewProgressObservation = ReviewProgressRecord & { begin_attempt?: boolean };
+export type ReviewProgressObservation = ReviewProgressRecord & {
+  begin_attempt?: boolean;
+  /** Compare-and-set a missed attempt transition after the dispatcher verifies its settled ledger row. */
+  replaces_attempt_id?: string | null;
+};
 export interface Ticket {
   work_kind?: 'delivery' | 'research';
   id: string;

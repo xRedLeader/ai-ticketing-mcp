@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   ensure,
@@ -40,6 +41,10 @@ const id = z.uuid(),
   timestamp = z.iso.datetime();
 export const reviewProgressSchema = z
   .object({
+    retry_fingerprint: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     submission_id: id,
     requirements_revision: z.number().int().positive(),
     state: z.enum([
@@ -98,6 +103,7 @@ const observationSchema = z
     review_id: id.nullable(),
     evidence_offset: z.number().int().min(0).max(50).nullable(),
     begin_attempt: z.boolean().optional(),
+    replaces_attempt_id: id.nullable().optional(),
   })
   .strict()
   .refine(
@@ -135,7 +141,11 @@ export async function observeReviewProgress(
   tx: Transaction,
   input: ReviewProgressObservation,
 ): Promise<boolean> {
-  const { begin_attempt: begin = false, ...incoming } = observationSchema.parse(input);
+  const {
+    begin_attempt: begin = false,
+    replaces_attempt_id: replaces,
+    ...incoming
+  } = observationSchema.parse(input);
   ensure(
     tx.setReviewProgress && tx.reviewProgress && tx.reviewWatchers,
     'UNSUPPORTED_REVIEW_PROGRESS',
@@ -221,13 +231,27 @@ export async function observeReviewProgress(
     previous.ticket_revision === incoming.ticket_revision &&
     previous.instance_id === incoming.instance_id &&
     previous.generation === incoming.generation;
+  if (
+    replaces !== undefined &&
+    (!same ||
+      previous.attempt_id !== replaces ||
+      previous.decision ||
+      previous.review_id ||
+      !incoming.attempt_id ||
+      incoming.state === 'reviewing' ||
+      incoming.lease_expires_at)
+  )
+    return false;
   if (same) {
     if (Date.parse(incoming.observed_at) < Date.parse(previous.observed_at)) return false;
     const held =
       previous.state === 'reviewing' &&
       previous.lease_expires_at !== null &&
       Date.parse(previous.lease_expires_at) > Date.parse(incoming.observed_at);
-    if (previous.attempt_id !== incoming.attempt_id && (held || (!begin && incoming.attempt_id !== null)))
+    if (
+      previous.attempt_id !== incoming.attempt_id &&
+      (held || (!begin && replaces === undefined && incoming.attempt_id !== null))
+    )
       return false;
     if (incoming.state === 'reviewing' && !begin && previous.state !== 'reviewing') return false;
     if (previous.state === 'recorded' && incoming.state !== 'recorded') return false;
@@ -349,6 +373,18 @@ export function reviewProgressView({
   if (current) {
     const result = {
       ...base,
+      ...(current.source === 'shared' &&
+      route.authority === 'binding' &&
+      current.state === 'unable_to_dispatch' &&
+      ['review_failed', 'provider_unavailable'].includes(current.reason) &&
+      current.attempt_id &&
+      !current.decision &&
+      !current.review_id &&
+      !current.lease_expires_at &&
+      watcher?.state === 'healthy' &&
+      ['healthy', 'blocked'].includes(route.health)
+        ? { retry_fingerprint: createHash('sha256').update(current.attempt_id).digest('hex') }
+        : {}),
       last_progress_at: current.progress_at,
       ...(current.decision ? { decision: current.decision } : {}),
     };
