@@ -89,8 +89,10 @@ export function buildReviewScorecard(
     const attempts = [...attemptIds].map((id) => {
       const attempt = observed.filter((row) => row.attempt_id === id);
       const started = attempt.find((row) => row.type === 'attempt_started');
+      const validation = attempt.find((row) => row.type === 'provider_usage')?.codex_validation;
       return {
         id,
+        ...(validation && { codex_validation: validation }),
         binding: started?.binding ?? null,
         generation: started?.generation ?? null,
         reviewer_id: started?.reviewer_id ?? null,

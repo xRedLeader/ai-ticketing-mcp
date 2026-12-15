@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"01a27ba1-1555-7e80-8ad5-866da771d989"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Checking the receipt."}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Comparing the observations."}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"{\"name\":\"ticket_review\",\"arguments\":{\"decision\":\"request_changes\",\"feedback\":\"Missing receipt.\"}}"}}
+{"type":"turn.completed","usage":{"input_tokens":44,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":25,"reasoning_output_tokens":0}}

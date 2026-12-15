@@ -11,6 +11,149 @@ const verdict = { decision: 'approve', feedback: 'fixture covered' };
 const message = { type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify(verdict) } };
 const start = { type: 'turn.started' };
 const end = { type: 'turn.completed' };
+
+// Codex 0.172.0 exec --json, local Responses fixture with two commentary messages and a final_answer.
+// The CLI omitted all three phases. The text, usage and thread are synthetic.
+const progressStream = new URL('./fixtures/codex-review-progress.jsonl', import.meta.url);
+
+it('selects the single terminal structured call in a native phase-less Codex stream', async () => {
+  const stdout = await readFile(progressStream, 'utf8');
+  const observations: any[] = [];
+  const result = await codexReview(
+    {
+      ...config,
+      bindingReviews: true,
+      observeReview: (type: string, data: unknown) => observations.push({ type, data }),
+    },
+    'review',
+    'private input',
+    async () => ({ stdout }),
+  );
+  assert.deepEqual(result, { decision: 'request_changes', feedback: 'Missing receipt.' });
+  assert.deepEqual(
+    observations.map((row) => row.type),
+    ['provider_started', 'provider_usage'],
+  );
+  assert.equal(observations[1].data.usage.input_tokens, 44);
+  assert.deepEqual(observations[1].data.codex_validation, {
+    messages: 3,
+    phases: { missing: 3, null: 0, commentary: 0, final_answer: 0, other: 0 },
+    outcome: 'accepted',
+  });
+  assert.doesNotMatch(JSON.stringify(observations), /private input|receipt|observations|thread_id|item_1/);
+});
+
+it('distinguishes progress from ambiguous or incomplete decisions and only observes fixed categories', async () => {
+  const msg = (text: unknown, phase?: unknown) => ({
+    type: 'item.completed',
+    item: { type: 'agent_message', text, phase },
+  });
+  const progress = msg('Checking private-sentinel.');
+  const commentary = msg('Checking private-sentinel.', 'commentary');
+  const final = msg(JSON.stringify(verdict), 'final_answer');
+  const conflict = JSON.stringify({ decision: 'request_changes', feedback: 'private-sentinel' });
+  const run = async (events: unknown[], outcome: string, code?: string) => {
+    const observations: any[] = [];
+    const review = codexReview(
+      { ...config, observeReview: (_type: string, data: unknown) => observations.push(data) },
+      'review',
+      'private-sentinel',
+      async () => ({ stdout: events.map((event) => JSON.stringify(event)).join('\n') }),
+    );
+    if (code) await assert.rejects(review, { code });
+    else assert.deepEqual(await review, verdict);
+    assert.doesNotMatch(JSON.stringify(observations), /private-sentinel|fixture covered/);
+    const diagnostic = observations[1].codex_validation;
+    assert.equal(diagnostic.outcome, outcome);
+    return diagnostic.phases;
+  };
+  assert.deepEqual(await run([start, commentary, progress, final, end], 'accepted'), {
+    missing: 1,
+    null: 0,
+    commentary: 1,
+    final_answer: 1,
+    other: 0,
+  });
+  await run([start, progress, msg(message.item.text, null), end], 'accepted');
+  const count = 'CODEX_MESSAGE_COUNT';
+  await run([start, commentary, end], 'no_final', count);
+  await run([start, final, final, end], 'multiple_finals', count);
+  await run([start, final, commentary, end], 'nonterminal_final', count);
+  await run([start, msg(null), final, end], 'invalid_message', count);
+  assert.equal(
+    (await run([start, msg('Checking.', 'private-sentinel'), final, end], 'unknown_phase', count)).other,
+    1,
+  );
+  for (const prior of [
+    message,
+    msg(conflict),
+    msg(conflict, 'commentary'),
+    msg('Result: ' + conflict),
+    msg('{"decision":"approve"'),
+    msg('I request changes.'),
+    msg('ticket_review'),
+  ])
+    await run([start, prior, final, end], 'ambiguous_progress', count);
+  await run([start, progress, final], 'incomplete_turn', 'CODEX_TURN_SEQUENCE');
+  const partial = { type: 'item.started', item: { type: 'agent_message', id: 'item_2' } };
+  await run([start, partial, final, end], 'incomplete_turn', 'CODEX_TURN_SEQUENCE');
+  await run([start, final, partial, end], 'incomplete_turn', 'CODEX_TURN_SEQUENCE');
+  await run([start, partial, { ...final, item: { ...final.item, id: 'item_2' } }, end], 'accepted');
+  await run(
+    [start, message, { type: 'item.completed', item: { type: 'reasoning' } }, end],
+    'nonterminal_final',
+    count,
+  );
+  await run([start, progress, final, start, end], 'unexpected_event', 'CODEX_UNEXPECTED_EVENT');
+  for (const type of ['mcp_tool_call', 'command_execution', 'web_search']) {
+    await run(
+      [start, progress, { type: 'item.started', item: { type } }, final, end],
+      'unexpected_event',
+      'CODEX_UNEXPECTED_EVENT',
+    );
+  }
+  await run([start, progress, msg('private-sentinel'), end], 'invalid_json', 'CODEX_DECISION_JSON');
+  await run([start, progress, msg('{"decision":"approve"}'), end], 'invalid_schema', 'CODEX_DECISION_SCHEMA');
+});
+
+it('rejects overwritten decision fields and inconsistent native message lifecycles', async () => {
+  const call = { name: 'ticket_review', arguments: { ...verdict, feedback: 'Checked "a": "b" and C:\\' } };
+  const text = JSON.stringify(call);
+  const part = (type: string, fields: Record<string, unknown> = {}) => ({
+    type,
+    item: { type: 'agent_message', id: 'item_1', ...fields },
+  });
+  const complete = part('item.completed', { text });
+  const begin = part('item.started');
+  const invoke = (items: unknown[]) =>
+    codexReview({ ...config, bindingReviews: true }, 'fixture', 'fixture', async () => ({
+      stdout: [start, ...items, end].map((event) => JSON.stringify(event)).join('\n'),
+    }));
+  assert.deepEqual(
+    await invoke([begin, part('item.updated', { text: text.slice(0, 12) }), complete]),
+    call.arguments,
+  );
+  for (const duplicate of [
+    text.replace('"decision"', '"decision":"request_changes","dec\\u0069sion"'),
+    text.replace(
+      '"arguments"',
+      '"arguments":{"decision":"request_changes","feedback":"earlier"},"arguments"',
+    ),
+    text.replace('"name"', '"name":"ticket_update","name"'),
+  ]) {
+    await assert.rejects(invoke([part('item.completed', { text: duplicate })]), {
+      code: 'CODEX_DECISION_SCHEMA',
+    });
+  }
+  for (const items of [
+    [begin, begin, complete],
+    [part('item.completed', { text: 'Checking.' }), complete],
+    [part('item.started', { phase: 'commentary' }), complete],
+    [part('item.updated', { text: text.replace('approve', 'request_changes') }), complete],
+  ])
+    await assert.rejects(invoke(items), { code: 'CODEX_UNEXPECTED_EVENT' });
+});
+
 it('observes only reported usage metadata on successful and failed native turns', async () => {
   const observations: any[] = [];
   const options = {
@@ -84,6 +227,14 @@ it('observes only reported usage metadata on successful and failed native turns'
     ),
   );
   assert.equal(observations[1].data.usage.input_tokens, 14);
+  assert.equal(observations[1].data.codex_validation.outcome, 'process_failed');
+  assert.doesNotMatch(JSON.stringify(observations), /PRIVATE_/);
+  observations.length = 0;
+  await assert.rejects(
+    codexReview(options, 'review', 'fixture', async () => ({ stdout: '{"text":"PRIVATE_PARTIAL' })),
+    { code: 'CODEX_INVALID_STREAM' },
+  );
+  assert.equal(observations[1].data.codex_validation.outcome, 'invalid_stream');
   assert.doesNotMatch(JSON.stringify(observations), /PRIVATE_/);
 });
 it('pins the optional signed-in Headroom route to the private loopback proxy', async () => {

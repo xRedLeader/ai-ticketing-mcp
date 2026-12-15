@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { bindingCall, bindingCallSchema } from './scoped-review-tool.mjs';
-import { codexUsage } from './review-observations.mjs';
+import { bindingCall, bindingCallSchema, reviewDecision } from './scoped-review-tool.mjs';
+import { codexEvents, codexUsage } from './review-observations.mjs';
 
 const schemaPath = fileURLToPath(new URL('./review-decision.schema.json', import.meta.url));
 // The pinned CLI reports its disabled code-mode host as an error item before the turn starts.
@@ -18,12 +18,102 @@ const startupEvent = (event, index) =>
     event.item?.type === 'error' &&
     event.item.message === disabledHostNotice);
 
-function providerFailure(stdout) {
+function completedMessages(events) {
+  return (events ?? []).filter(
+    (event) => event?.type === 'item.completed' && event.item?.type === 'agent_message',
+  );
+}
+
+function validationSummary(messages, outcome) {
+  const phases = { missing: 0, null: 0, commentary: 0, final_answer: 0, other: 0 };
+  for (const { item } of messages) {
+    if (item.phase === undefined) phases.missing++;
+    else if (item.phase === null) phases.null++;
+    else if (item.phase === 'commentary' || item.phase === 'final_answer') phases[item.phase]++;
+    else phases.other++;
+  }
+  return { messages: messages.length, phases, outcome };
+}
+
+function validateReview(events, binding) {
+  const messages = completedMessages(events);
+  const validation = validationSummary(messages, 'accepted');
+  const reject = (code, outcome) => ({ code, validation: { ...validation, outcome } });
+  if (!events || events.some((event) => typeof event?.type !== 'string'))
+    return reject('CODEX_INVALID_STREAM', 'invalid_stream');
+  const start = events.findIndex((event) => event.type === 'turn.started');
+  if (start < 0 || !events.slice(0, start).every(startupEvent) || events.at(-1).type !== 'turn.completed')
+    return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
+  const items = events.slice(start + 1, -1);
+  const outstanding = new Map();
+  const completed = new Set();
+  for (const { type, item } of items) {
+    if (
+      !['item.started', 'item.updated', 'item.completed'].includes(type) ||
+      !['reasoning', 'agent_message', 'plan'].includes(item?.type)
+    )
+      return reject('CODEX_UNEXPECTED_EVENT', 'unexpected_event');
+    // The CLI also emits standalone completions. Never let a second item overwrite one.
+    if (type === 'item.completed' && item.id === undefined) continue;
+    if (typeof item.id !== 'string' || !item.id) return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
+    const previous = outstanding.get(item.id);
+    if (
+      completed.has(item.id) ||
+      (type === 'item.started' && previous) ||
+      (previous && previous.type !== item.type) ||
+      (previous?.phase != null && previous.phase !== item.phase) ||
+      (item.type === 'agent_message' &&
+        previous?.text != null &&
+        (typeof previous.text !== 'string' ||
+          typeof item.text !== 'string' ||
+          !item.text.startsWith(previous.text)))
+    )
+      return reject('CODEX_UNEXPECTED_EVENT', 'unexpected_event');
+    if (type === 'item.completed') {
+      outstanding.delete(item.id);
+      completed.add(item.id);
+    } else outstanding.set(item.id, item);
+  }
+  if (outstanding.size) return reject('CODEX_TURN_SEQUENCE', 'incomplete_turn');
+
+  const ambiguous = (outcome) => reject('CODEX_MESSAGE_COUNT', outcome);
+  if (validation.phases.other) return ambiguous('unknown_phase');
+  if (messages.some(({ item }) => typeof item.text !== 'string' || !item.text.trim()))
+    return ambiguous('invalid_message');
+  const last = messages.at(-1)?.item;
+  if (validation.phases.final_answer > 1) return ambiguous('multiple_finals');
+  if (validation.phases.final_answer && last.phase !== 'final_answer') return ambiguous('nonterminal_final');
+  if (!last || last.phase === 'commentary') return ambiguous('no_final');
+  if (items.at(-1) !== messages.at(-1)) return ambiguous('nonterminal_final');
+
+  // Codex 0.172.0 drops phase on both progress and final messages. Only plain narration
+  // may precede the terminal call. Never search backwards for a parseable verdict.
+  for (const { item } of messages.slice(0, -1)) {
+    if (
+      /[{}]|\b(?:ticket_review|approve[ds]?|request(?:ed|ing)?[ _-]+changes|changes[ _-]+requested)\b/i.test(
+        item.text,
+      )
+    )
+      return ambiguous('ambiguous_progress');
+  }
+  let value;
   try {
-    const events = stdout
-      .trim()
-      .split(/\r?\n/)
-      .map((line) => JSON.parse(line));
+    value = JSON.parse(last.text);
+  } catch {
+    return reject('CODEX_DECISION_JSON', 'invalid_json');
+  }
+  const parsed = (binding ? bindingCall : reviewDecision).safeParse(value);
+  if (!parsed.success) return reject('CODEX_DECISION_SCHEMA', 'invalid_schema');
+  // JSON.parse keeps the last occurrence of each key. After strict shape validation,
+  // any extra member in the source overwrote a field. Skip escaped quotes inside strings.
+  const members = last.text.replace(/\\./g, '').match(/"\s*:/g)?.length;
+  if (members !== Object.keys(value).length + (binding ? Object.keys(value.arguments).length : 0))
+    return reject('CODEX_DECISION_SCHEMA', 'invalid_schema');
+  return { decision: binding ? parsed.data.arguments : parsed.data, validation };
+}
+
+function providerFailure(events) {
+  try {
     const start = events.findIndex((event) => event.type === 'turn.started');
     const failure = events.at(-1);
     const message = failure?.error?.message;
@@ -49,11 +139,11 @@ function providerFailure(stdout) {
         return new ReviewLaunchError({
           message: 'Review request was rate-limited.',
           code: 'RATE_LIMITED',
-          reviewUsage: codexUsage(stdout),
+          reviewUsage: codexUsage(events),
         });
       return Object.assign(new Error('Provider acceptance is unknown. Inspect before retrying.'), {
         code: 'REVIEW_ACCEPTANCE_UNKNOWN',
-        reviewUsage: codexUsage(stdout),
+        reviewUsage: codexUsage(events),
       });
     }
   } catch {
@@ -104,14 +194,16 @@ export function runCodex(binary, args, cwd, input) {
           return resolve({ stdout, stderr });
         }
         const bounded = error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        const events = codexEvents(stdout);
         if (!bounded && Number.isInteger(error.code) && input !== undefined && inputDelivered) {
-          const provider = providerFailure(stdout);
+          const provider = providerFailure(events);
           if (provider) return reject(provider);
         }
         const failure = new Error(
           bounded ? 'Codex process timed out or exceeded its output limit.' : 'Codex process failed.',
         );
-        failure.reviewUsage = codexUsage(stdout);
+        failure.reviewUsage = codexUsage(events);
+        failure.reviewValidation = validationSummary(completedMessages(events), 'process_failed');
         failure.code =
           error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
             ? 'CODEX_OUTPUT_LIMIT'
@@ -234,57 +326,31 @@ export async function codexReview(config, instructions, input, invoke = runCodex
     try {
       ({ stdout } = await invoke(config.codexPath, args, cwd, instructions + '\n\n' + input));
     } catch (error) {
-      if (error.reviewUsage) config.observeReview?.('provider_usage', { usage: error.reviewUsage });
+      if (error.reviewUsage)
+        config.observeReview?.('provider_usage', {
+          usage: error.reviewUsage,
+          codex_validation: error.reviewValidation ?? validationSummary([], 'provider_failed'),
+        });
       throw error;
     }
-    config.observeReview?.('provider_usage', { usage: codexUsage(stdout) });
-    const provider = providerFailure(stdout);
+    const events = codexEvents(stdout);
+    const provider = providerFailure(events);
+    const result = provider
+      ? { validation: validationSummary([], 'provider_failed') }
+      : validateReview(events, config.bindingReviews);
+    config.observeReview?.('provider_usage', {
+      usage: codexUsage(events),
+      codex_validation: result.validation,
+    });
     if (provider) throw provider;
-    let code = 'CODEX_INVALID_STREAM';
-    try {
-      const events = stdout
-        .trim()
-        .split(/\r?\n/)
-        .map((line) => JSON.parse(line));
-      const start = events.findIndex((e) => e.type === 'turn.started');
-      code = 'CODEX_TURN_SEQUENCE';
-      const items = events.slice(start + 1, -1);
-      const messages = items.filter(
-        (e) =>
-          e.type === 'item.completed' && e.item?.type === 'agent_message' && e.item.phase !== 'commentary',
-      );
-      if (
-        start >= 0 &&
-        events.slice(0, start).every(startupEvent) &&
-        events.at(-1)?.type === 'turn.completed'
-      ) {
-        code = 'CODEX_UNEXPECTED_EVENT';
-        if (
-          !items.every(
-            (e) =>
-              ['item.started', 'item.updated', 'item.completed'].includes(e.type) &&
-              ['reasoning', 'agent_message', 'plan'].includes(e.item?.type),
-          )
-        )
-          throw new Error();
-        code = 'CODEX_MESSAGE_COUNT';
-        if (messages.length !== 1 || ![undefined, 'final_answer'].includes(messages[0].item.phase))
-          throw new Error();
-        code = 'CODEX_DECISION_JSON';
-        const value = JSON.parse(messages[0].item.text);
-        code = 'CODEX_DECISION_SCHEMA';
-        return config.bindingReviews ? bindingCall.parse(value).arguments : value;
-      }
-    } catch {
-      // JSON parse errors can quote private input.
-    }
+    if (result.decision) return result.decision;
     throw Object.assign(
       new Error(
         config.bindingReviews
           ? 'Codex did not return one complete scoped ticket_review call.'
           : 'Codex did not return one complete tool-free review decision.',
       ),
-      { code },
+      { code: result.code },
     );
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 3 });

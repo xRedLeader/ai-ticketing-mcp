@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { it, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildReviewScorecard, ledgerObservations } from '../scripts/review-scorecard.js';
 import { createSqliteAdapters } from '../src/adapters/sqlite.js';
 import { createRuntime } from '../src/runtime.js';
 import { fixture } from '../src/testing/contracts.js';
@@ -170,6 +171,57 @@ it('discovers existing and future enrollments with one config and deduplicates a
   const health = await s.adapters.storage.reviewDispatch!(future.project.id);
   assert.ok(health!.heartbeat_at);
   assert.equal(health!.issue, null);
+});
+
+it('records one phase-less binding decision and parks conflicting calls across host restarts', async (t) => {
+  const s = await setup(t);
+  await s.enroll(s.f);
+  const stream = await readFile(new URL('./fixtures/codex-review-progress.jsonl', import.meta.url), 'utf8');
+  const invoke = s.dependencies.invokeCodex;
+  let sends = 0;
+  s.dependencies.invokeCodex = async (...args) => {
+    if (args[1].includes('login')) return invoke(...args);
+    const conflict = JSON.stringify({
+      name: 'ticket_review',
+      arguments: { decision: 'approve', feedback: 'private-sentinel' },
+    });
+    return {
+      stdout:
+        ++sends === 1
+          ? stream
+          : stream.replace('Checking the receipt.', JSON.stringify(conflict).slice(1, -1)),
+      stderr: '',
+    };
+  };
+  const first = await s.submit(s.f);
+  const host = await s.host();
+  await host.runOnce();
+  const second = await s.submit(s.f);
+  await host.runOnce();
+  await host.close();
+  await (await s.host()).runOnce();
+  assert.equal(sends, 2);
+  const reviews = (submission_id: string) => s.adapters.storage.find('reviews', { where: { submission_id } });
+  assert.deepEqual(
+    (await reviews(first.submission.id)).map((review) => review.decision),
+    ['request_changes'],
+  );
+  assert.equal((await s.f.read(first.ticket.id)).ticket.status, 'ready');
+  assert.deepEqual(await reviews(second.submission.id), []);
+  assert.equal((await s.f.read(second.ticket.id)).ticket.status, 'in_review');
+  assert.match(JSON.stringify(s.events), /CODEX_MESSAGE_COUNT/);
+  const observations = ledgerObservations(s.config.ledger);
+  const report = buildReviewScorecard(observations, []);
+  assert.equal(report.totals.observed_provider_invocations, 2);
+  const diagnostic = (id: string) =>
+    report.rows.find((row) => row.submission_id === id)!.attempts[0]!.codex_validation;
+  assert.equal(diagnostic(first.submission.id).outcome, 'accepted');
+  assert.equal(diagnostic(second.submission.id).outcome, 'ambiguous_progress');
+  assert.equal(diagnostic(second.submission.id).phases.missing, 3);
+  assert.doesNotMatch(
+    JSON.stringify([s.events, observations, report]),
+    /private-sentinel|receipt|observations\./i,
+  );
 });
 
 it('future-only excludes an older submission despite new comments and admits a genuine later submission', async (t) => {
