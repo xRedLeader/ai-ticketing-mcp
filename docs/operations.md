@@ -8,6 +8,23 @@ Do not run automatic migrations from every HTTP process. Compose runs an explici
 
 The durable execution stack requires a controlled migration and restart/reconnect of all runtimes and companions; see [execution recovery upgrades](execution-companion.md#controlled-upgrade). Migration identity is the full filename: preserve both accepted project-memory/execution filenames and main's independent review-fixes filenames even when numeric prefixes coincide. Backups and restore verification include runs, continuations, controller ownership, immutable attempts and observations.
 
+### Recovering oversized PostgreSQL milestone outcomes
+
+Older PostgreSQL adapters JSON-encoded the text in `milestones.outcome` on every write, including membership changes. Large values can cause reads or assignments to fail. The corrected adapter prevents further growth and leaves existing text untouched because quoted strings can be intentional. SQLite stores and decodes its own representation and needs no repair.
+
+Before retrying assignments, pause writers for the affected milestone, back up PostgreSQL and upgrade all writers. Check the size and revision without fetching the outcome into an MCP response. In `psql`, set `project_id` and `milestone_id` to the two UUIDs.
+
+```sql
+SELECT revision, completed_at, octet_length(outcome) AS bytes,
+       encode(sha256(convert_to(outcome, 'UTF8')), 'hex') AS outcome_sha256
+FROM milestones
+WHERE project_id = :'project_id' AND id = :'milestone_id';
+```
+
+1. Verify the last intentional outcome against the original create or update request or a trusted backup. Preserve literal quotes and escapes. Do not recursively decode all rows or infer the number of layers from the revision.
+2. For an open milestone, submit just the verified outcome with `milestone_update`, the current `expected_revision` and a fresh idempotency key. An update reopens a completed milestone, so coordinate renewed exit confirmation before editing one. Verify the stored size and digest before reading the full milestone.
+3. Check each ticket's current membership with `ticket_get`. Skip already attached tickets and reconcile any changed membership. Replay only missing `ticket_milestone_set` requests with their original arguments and keys. Stop on a conflict. Check all pages of `milestone_get` against the intended membership and confirm the outcome is unchanged.
+
 ## SQLite local operation
 
 Select `STORAGE_ADAPTER=sqlite` and `SQLITE_PATH` for the persistent file, or use the CLI's `--sqlite PATH` convenience flag. SQLite stdio bootstraps its schema automatically. `EMBEDDING_PROVIDER=none` avoids external inference; SQLite search always uses FTS5 and explicitly reports full-text-only capability. SQLite stdio drains its durable indexing queue with one in-flight background indexOnce call and awaits it during shutdown; no separate worker is needed. PostgreSQL and HTTP deployments keep the existing worker command.
