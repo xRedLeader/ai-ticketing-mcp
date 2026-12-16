@@ -64,7 +64,7 @@ test('oversized stored results produce small MCP errors and roll back work befor
     name: 'M',
     outcome: 'original',
     exit_criteria: ['done'],
-  })) as { id: string };
+  })) as { id: string; revision: number };
   const original = (await a.storage.get('milestones', m.id))!;
   const huge = 'x'.repeat(responseByteLimit + 100);
   await a.storage.transaction(project_id, (tx) => tx.put('milestones', { ...original, outcome: huge }));
@@ -94,6 +94,13 @@ test('oversized stored results produce small MCP errors and roll back work befor
     );
   const before = await state();
   await assert.rejects(f.app.execute(f.worker.id, 'work_claim', claim), hasCode('RESPONSE_TOO_LARGE'));
+  assert.deepEqual(await state(), before);
+  assert.equal((await a.storage.get('tickets', ticket.id))?.revision, ticket.revision);
+  await a.storage.transaction(project_id, (tx) => tx.put('tickets', { ...ticket, key: huge }));
+  await assert.rejects(
+    f.app.execute(f.worker.id, 'work_claim', { ...claim, include_context: false }),
+    hasCode('RESPONSE_TOO_LARGE'),
+  );
   assert.deepEqual(await state(), before);
   assert.equal((await a.storage.get('tickets', ticket.id))?.revision, ticket.revision);
   await a.storage.transaction(project_id, (tx) => tx.put('tickets', ticket));

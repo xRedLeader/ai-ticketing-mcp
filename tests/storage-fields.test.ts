@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readSqliteMigrations } from '../src/hot-reload-sqlite.js';
 import { resolve } from 'node:path';
 import { decode, encode } from '../src/adapters/sqlite.js';
-import { encode as pgEncode } from '../src/adapters/postgres.js';
+import { encode as pgEncode, decode as pgDecode } from '../src/adapters/postgres.js';
 import { fieldType, tables } from '../src/adapters/fields.js';
 import { examples, schemaCheck } from './storage-fixtures.js';
 
@@ -32,6 +32,12 @@ test('SQLite migrated tables and every field survive 50 read/write cycles', asyn
   }
 });
 test('codecs scope shared column names and reject unregistered columns', () => {
+  for (const read of [decode, pgDecode])
+    assert.deepEqual(read('milestones', { cursor: '42', execution: null, work_kind: 'delivery' }), {
+      cursor: '42',
+      execution: null,
+      work_kind: 'delivery',
+    });
   const outcome = '"intentionally quoted"';
   assert.equal(pgEncode('milestones', 'outcome', outcome), outcome);
   assert.equal(encode('milestones', 'outcome', outcome), JSON.stringify(outcome));

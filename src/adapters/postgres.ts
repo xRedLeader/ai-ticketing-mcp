@@ -37,42 +37,33 @@ import { milestoneProgress, milestoneProgressSql } from './milestones.js';
 import { nextReviewWatcher } from '../review-route.js';
 import { validateReviewTarget, validateReviewTargetCheck } from '../review-readiness.js';
 
-import { columns, fieldType } from './fields.js';
+import { columns, writeColumns, omittedField, fieldType } from './fields.js';
 
 export function encode(table: Table, key: string, value: unknown) {
   return fieldType(table, key) === 'jsonb' ? JSON.stringify(value) : value;
 }
 type Executor = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
-export function decode(row: Record<string, unknown>) {
+export function decode(table: Table, row: Record<string, unknown>) {
   return Object.fromEntries(
     Object.entries(row)
-      .filter(
-        ([key, value]) =>
-          !(
-            (key === 'work_kind' && value === 'delivery') ||
-            (key === 'spike_ids' && Array.isArray(value) && !value.length)
-          ) &&
-          (![
-            'execution_hints',
-            'execution',
-            'github_pull_request',
-            'scheduling_policy',
-            'reviewer_actor_id',
-          ].includes(key) ||
-            value !== null),
-      )
+      .filter(([key, value]) => !omittedField(table, key, value))
       .map(([key, value]) => [
         key,
         value instanceof Date
           ? value.toISOString()
-          : key === 'seq' ||
-              key === 'event_seq' ||
-              key === 'after_event_seq' ||
-              key === 'cursor' ||
-              (key === 'exit_code' && value !== null)
+          : value !== null && columns[table].includes(key) && fieldType(table, key) === 'int8'
             ? Number(value)
             : value,
       ]),
+  );
+}
+
+function reviewRow(row: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [
+      key,
+      value instanceof Date ? value.toISOString() : key === 'after_event_seq' ? Number(value) : value,
+    ]),
   );
 }
 function translate(error: unknown): never {
@@ -96,7 +87,7 @@ function repository(db: Executor): Transaction {
           ticketId,
         ])
       ).rows[0];
-      return row ? (decode(row) as unknown as ReviewProgressRecord) : null;
+      return row ? (reviewRow(row) as unknown as ReviewProgressRecord) : null;
     },
     async setReviewProgress(progress) {
       await db.query(
@@ -131,7 +122,7 @@ function repository(db: Executor): Transaction {
             projectId ?? null,
           ],
         )
-      ).rows.map(decode) as unknown as ReviewHostTarget[];
+      ).rows.map(reviewRow) as unknown as ReviewHostTarget[];
     },
     async reviewTargetChecks(projectId, targets) {
       return (
@@ -139,7 +130,7 @@ function repository(db: Executor): Transaction {
           'SELECT * FROM review_target_checks WHERE project_id=$1 AND ($2::text[] IS NULL OR target=ANY($2::text[])) ORDER BY target LIMIT 101',
           [projectId, targets ?? null],
         )
-      ).rows.map(decode) as unknown as ReviewTargetCheck[];
+      ).rows.map(reviewRow) as unknown as ReviewTargetCheck[];
     },
     async setReviewTarget(target, heartbeat = false) {
       validateReviewTarget(target);
@@ -181,7 +172,7 @@ function repository(db: Executor): Transaction {
     async reviewWatchers(projectId) {
       return (
         await runQuery('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
-      ).rows.map(decode) as unknown as ReviewWatcher[];
+      ).rows.map(reviewRow) as unknown as ReviewWatcher[];
     },
     async setReviewWatcher(incoming) {
       if (incoming.source === 'shared' && incoming.state === 'healthy') {
@@ -198,7 +189,7 @@ function repository(db: Executor): Transaction {
           incoming.source,
         ])
       ).rows[0];
-      const next = nextReviewWatcher(row ? (decode(row) as unknown as ReviewWatcher) : null, incoming);
+      const next = nextReviewWatcher(row ? (reviewRow(row) as unknown as ReviewWatcher) : null, incoming);
       await runQuery(
         'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
         [
@@ -228,7 +219,7 @@ function repository(db: Executor): Transaction {
     async reviewDispatch(projectId) {
       const row = (await runQuery('SELECT * FROM review_dispatches WHERE project_id=$1', [projectId]))
         .rows[0];
-      return row ? (decode(row) as unknown as ReviewDispatch) : null;
+      return row ? (reviewRow(row) as unknown as ReviewDispatch) : null;
     },
     async reviewDispatches(limit, afterProjectId) {
       ensure(
@@ -243,7 +234,7 @@ function repository(db: Executor): Transaction {
               'SELECT * FROM review_dispatches WHERE project_id>$1 ORDER BY project_id LIMIT $2',
               [afterProjectId, limit],
             );
-      return rows.rows.map(decode) as unknown as ReviewDispatch[];
+      return rows.rows.map(reviewRow) as unknown as ReviewDispatch[];
     },
     async setReviewDispatch(
       projectId,
@@ -325,7 +316,9 @@ function repository(db: Executor): Transaction {
     },
     async lockExecutionController() {
       const result = await runQuery("SELECT * FROM execution_controllers WHERE id='execution' FOR UPDATE");
-      return result.rows[0] ? (decode(result.rows[0]) as unknown as Tables['execution_controllers']) : null;
+      return result.rows[0]
+        ? (decode('execution_controllers', result.rows[0]) as unknown as Tables['execution_controllers'])
+        : null;
     },
     async compareExecutionRun(previous, next) {
       ensure(
@@ -386,7 +379,7 @@ function repository(db: Executor): Transaction {
         `SELECT q.* FROM notes q WHERE q.project_id=$1 AND q.ticket_id=$2 AND q.kind='question' AND q.blocking=$3 AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.answer_to=q.id AND a.kind='answer') ORDER BY q.created_at,q.id LIMIT $4 OFFSET $5`,
         [projectId, ticketId, blocking, limit, offset],
       );
-      return result.rows.map(decode) as unknown as Note[];
+      return result.rows.map((row) => decode('notes', row)) as unknown as Note[];
     },
     async workCandidates(
       projectId,
@@ -416,7 +409,7 @@ function repository(db: Executor): Transaction {
         `SELECT t.* FROM tickets t WHERE t.project_id=$1 AND t.work_kind='delivery' AND t.status IN ('ready','in_progress') AND (t.assignee_id IS NULL OR t.assignee_id=$2) AND t.capabilities <@ $3::text[] AND t.labels @> $4::text[] AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.ticket_id=t.id AND c.expires_at>$5) AND NOT EXISTS(SELECT 1 FROM links l JOIN tickets prerequisite ON prerequisite.id=l.source_id WHERE l.target_id=t.id AND l.kind='blocks' AND prerequisite.status<>'done') AND NOT EXISTS(SELECT 1 FROM notes q WHERE q.ticket_id=t.id AND q.kind='question' AND q.blocking AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.answer_to=q.id AND a.kind='answer')) ORDER BY ${order} LIMIT $6 OFFSET $7`,
         [projectId, actorId, capabilities, labels, now, limit, offset],
       );
-      return result.rows.map(decode) as unknown as Tables['tickets'][];
+      return result.rows.map((row) => decode('tickets', row)) as unknown as Tables['tickets'][];
     },
     async get<K extends Table>(table: K, id: string) {
       const rows = await this.find(table, { where: { id } as Query<Tables[K]>['where'], limit: 1 });
@@ -460,14 +453,12 @@ function repository(db: Executor): Transaction {
         `SELECT * FROM "${table}"${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}${order ? ` ORDER BY ${order}` : ''} LIMIT $${values.length - 1} OFFSET $${values.length}`,
         values,
       );
-      return result.rows.map(decode) as unknown as Tables[K][];
+      return result.rows.map((row) => decode(table, row)) as unknown as Tables[K][];
     },
     async put<K extends Table>(table: K, value: Tables[K]) {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
       const record = value as unknown as Record<string, unknown>;
-      const keys = columns[table]!.filter(
-        (key) => !['work_kind', 'spike_ids', 'github_enabled'].includes(key) || record[key] !== undefined,
-      );
+      const keys = writeColumns(table, record);
       const values = keys.map((key) => encode(table, key, record[key]));
       const names = keys.map((key) => field(table, key));
       const conflict =
@@ -742,7 +733,7 @@ export class PostgresStorage implements StorageAdapter {
       `UPDATE jobs SET locked_until=now()+($2 * interval '1 millisecond'), lock_token=$3 WHERE id IN (SELECT id FROM jobs WHERE available_at<=now() AND attempts<$4 AND (locked_until IS NULL OR locked_until<now()) ORDER BY available_at,id FOR UPDATE SKIP LOCKED LIMIT $1) RETURNING *`,
       [limit, leaseMs, randomUUID(), MAX_INDEX_JOB_ATTEMPTS],
     );
-    return result.rows.map(decode) as unknown as Job[];
+    return result.rows.map((row) => decode('jobs', row)) as unknown as Job[];
   }
   async finishJob(job: Job, error?: string) {
     if (!error) {
@@ -789,7 +780,7 @@ export class PostgresStorage implements StorageAdapter {
       `UPDATE outbound_deliveries SET locked_until=now()+($3 * interval '1 millisecond'), lock_token=gen_random_uuid(), attempt_count=least(attempt_count::bigint+1,2147483647)::integer WHERE id IN (SELECT id FROM outbound_deliveries WHERE target_fingerprint=$1 AND sent_at IS NULL AND next_attempt_at<=now() AND (locked_until IS NULL OR locked_until<=now()) ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT $2) RETURNING *`,
       [targetFingerprint, limit, leaseMs],
     );
-    return result.rows.map(decode) as unknown as OutboundDelivery[];
+    return result.rows.map((row) => decode('outbound_deliveries', row)) as unknown as OutboundDelivery[];
   }
   async finishDelivery(delivery: OutboundDelivery, outcome: DeliveryOutcome): Promise<void> {
     if (!delivery.lock_token) return;

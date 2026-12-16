@@ -40,7 +40,7 @@ import { milestoneProgress, milestoneProgressSql } from './milestones.js';
 import { nextReviewWatcher } from '../review-route.js';
 import { validateReviewTarget, validateReviewTargetCheck } from '../review-readiness.js';
 
-import { columns, fieldType, sqliteJson } from './fields.js';
+import { columns, writeColumns, omittedField, fieldType, sqliteJson } from './fields.js';
 
 export function encode(table: Table, key: string, value: unknown): SQLInputValue {
   if (value === undefined) return null;
@@ -59,29 +59,16 @@ export function encode(table: Table, key: string, value: unknown): SQLInputValue
 }
 export function decode(table: Table, row: Record<string, unknown>) {
   return Object.fromEntries(
-    Object.entries(row).flatMap(([key, value]) => {
-      if (
-        (table === 'tickets' && key === 'work_kind' && value === 'delivery') ||
-        (table === 'idea_tickets' && key === 'spike_ids' && value === '[]') ||
-        (value === null &&
-          ((table === 'projects' &&
-            ['execution_hints', 'scheduling_policy', 'reviewer_actor_id'].includes(key)) ||
-            (table === 'tickets' && ['execution_hints', 'github_pull_request'].includes(key)) ||
-            (table === 'claims' && key === 'execution')))
-      )
-        return [];
+    Object.entries(row).flatMap(([key, raw]) => {
       // A newer additive schema may return extra columns to an older reader.
-      if (!columns[table].includes(key)) return [[key, value]];
-      return [
-        [
-          key,
-          sqliteJson(table, key) && typeof value === 'string'
-            ? JSON.parse(value)
-            : fieldType(table, key) === 'bool'
-              ? value === 1
-              : value,
-        ],
-      ];
+      if (!columns[table].includes(key)) return [[key, raw]];
+      const value =
+        sqliteJson(table, key) && typeof raw === 'string'
+          ? JSON.parse(raw)
+          : fieldType(table, key) === 'bool'
+            ? raw === 1
+            : raw;
+      return omittedField(table, key, value) ? [] : [[key, value]];
     }),
   );
 }
@@ -464,9 +451,7 @@ function repository(db: DatabaseSync): Transaction {
     async put<K extends Table>(table: K, value: Tables[K]) {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
       const record = value as unknown as Record<string, unknown>;
-      const keys = columns[table].filter(
-        (key) => !['work_kind', 'spike_ids', 'github_enabled'].includes(key) || record[key] !== undefined,
-      );
+      const keys = writeColumns(table, record);
       ensure(
         typeof record.id === 'string' && record.id.length > 0,
         'INVALID_REFERENCE',

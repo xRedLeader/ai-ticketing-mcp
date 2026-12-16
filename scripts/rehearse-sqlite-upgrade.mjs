@@ -86,6 +86,26 @@ try {
   }
   const b = open(next, filename);
   await b.storage.migrate('controlled');
+  const { tables } = await load(candidate, 'adapters/fields.js');
+  const prior = open(old, before);
+  const schema = new DatabaseSync(before, { readOnly: true });
+  try {
+    // Compare the fixture through each release's own decoder before any upgraded writes.
+    for (const table of tables) {
+      if (!schema.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) continue;
+      const query = { order: [{ field: 'id' }], limit: 10001 };
+      const original = await prior.storage.find(table, query);
+      const current = await b.storage.find(table, query);
+      assert.ok(original.length < query.limit, 'Fixture exceeds one page in ' + table);
+      assert.equal(current.length, original.length, table);
+      for (const [index, row] of original.entries())
+        for (const [key, value] of Object.entries(row))
+          assert.deepEqual(current[index][key], value, table + '.' + key);
+    }
+  } finally {
+    schema.close();
+    await close(prior);
+  }
   f.clock.now = new Date(timedOut.claim.expires_at);
   const make = (adapters) => nextApp.createApplication({ ...adapters, autoAssignProjects: [], now });
   const upgraded = make(b);

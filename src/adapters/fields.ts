@@ -430,3 +430,27 @@ export function sqliteJson(table: Table, key: string) {
   // Existing SQLite milestones store one JSON string layer. PostgreSQL stores plain text.
   return type === 'jsonb' || type === '_text' || (table === 'milestones' && key === 'outcome');
 }
+
+export function writeColumns(table: Table, record: Record<string, unknown>) {
+  return columns[table].filter(
+    (key) =>
+      record[key] !== undefined ||
+      !(
+        (table === 'tickets' && key === 'work_kind') ||
+        (table === 'idea_tickets' && key === 'spike_ids') ||
+        (table === 'projects' && key === 'github_enabled')
+      ),
+  );
+}
+
+export function omittedField(table: Table, key: string, value: unknown) {
+  return (
+    (table === 'tickets' && key === 'work_kind' && value === 'delivery') ||
+    (table === 'idea_tickets' && key === 'spike_ids' && Array.isArray(value) && !value.length) ||
+    (value === null &&
+      ((table === 'projects' &&
+        ['execution_hints', 'scheduling_policy', 'reviewer_actor_id'].includes(key)) ||
+        (table === 'tickets' && ['execution_hints', 'github_pull_request'].includes(key)) ||
+        (table === 'claims' && key === 'execution')))
+  );
+}

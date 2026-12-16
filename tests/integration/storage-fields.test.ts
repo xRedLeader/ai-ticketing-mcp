@@ -30,7 +30,7 @@ test('PostgreSQL field types match the migrated schema and round-trip via pg 50 
         examples.map(({ table, key }, i) => encode(table, key, values[i])),
       );
       values = examples.map(({ table, key, value }, i) => {
-        const actual = decode({ [key]: result.rows[0]['v' + i] })[key];
+        const actual = decode(table, { [key]: result.rows[0]['v' + i] })[key];
         assert.deepEqual(actual, value, table + '.' + key);
         return actual;
       });
