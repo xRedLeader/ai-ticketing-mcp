@@ -343,6 +343,24 @@ Recreate least-privilege runtime grants for the restored database before connect
 
 Use `scripts/verify-restore.ts` to compare a source and restored database with `SOURCE_DATABASE_URL` and `RESTORE_DATABASE_URL`; it performs read-only checks. On each connection, it resolves the application schema through the `schema_migrations` table visible on `search_path` and requires the core ticketing tables in that same schema. A missing migration table or incomplete application schema fails verification, even when both databases are identically incomplete. It discovers all ordinary and partitioned tables in that schema, rejects missing or extra tables and column mismatches, and compares canonical row counts/hashes through repeatable-read cursors. Newly migrated durable tables and composite keys are included automatically, along with search tables. Set both connection search paths to expose the intended migration table and its application tables. Verification rejects a path that shadows an inventoried table. Compare a quiescent source matching the backup point: the two database snapshots are independent and legitimate newer source writes differ from an older backup. Retention and restoration scheduling belong to the operator. No destructive restore or automatic deletion command is exposed over MCP.
 
+### Verify a SQLite to PostgreSQL copy
+
+Keep writers stopped. Use a consistent SQLite backup and an isolated PostgreSQL target at matching schema versions. Run the check after copying and before switching any clients. Supply the target connection through `DATABASE_URL`.
+
+```sh
+node dist/cli.js verify-copy --sqlite /backups/ticketing.sqlite
+```
+
+Require exit 0 and `verified: true`. The command opens read-only snapshots, compares columns and primary-key-ordered rows, and reports the first mismatch without row contents. It compares logical values across the adapter tables and five review tables. For example, SQLite stores a milestone outcome as a JSON string and PostgreSQL stores its decoded text. Preserve intentional quotes. The check excludes migration metadata, derived search indexes and external files such as the review ledger. Verify those separately. On failure, keep the original database authoritative, correct the copy procedure and repeat verification against a fresh target. The command does not import or repair data.
+
+### Monitor stored values
+
+The persistent worker scans mapped text and JSON fields at startup and one hour after each scan finishes. Each table uses one aggregate query. PostgreSQL limits each statement to five seconds and lock waits to 500 ms. Schedule a single worker where scan load matters. HTTP requests, stdio and `worker --once` do not start scans.
+
+Watch stderr for `storage_health` warnings or `storage_health_failed`. Reports contain field names, maximum byte counts and suspicious counts. Warnings flag values of at least 1 MiB, a maximum that at least doubled to 64 KiB or more since the previous scan, repeated outer escaping, and unexpected JSON strings. PostgreSQL uses stored JSONB size, which can reflect compression. Treat warnings as leads. Inspect a consistent backup before considering any repair. Valid quoted text and large evidence can trigger warnings.
+
+Run `node dist/cli.js storage-check` with the runtime database configuration or add `--sqlite PATH` for a migrated SQLite database. Exit 0 means clean, 2 means warnings and 1 means the check failed. A one-off scan has no prior growth sample.
+
 ## Benchmarks
 
 Set `BENCHMARK_DATABASE_URL` to a disposable database and run `npm run benchmark`. Default: 100,000 tickets and 32 concurrent clients, testing reads, writes, claims, and hybrid retrieval. The benchmark deliberately uses synthetic 768-dimensional embeddings and excludes provider inference; it is a coordination benchmark, not proof of production model retrieval quality. It reports actual host characteristics and writes ignored `benchmark-results.json`.
