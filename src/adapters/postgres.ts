@@ -364,7 +364,6 @@ const jsonColumns = new Set([
   'pending',
   'active',
   'process_identity',
-  'outcome',
   'artifacts',
   'completion_condition',
   'metadata',
@@ -381,6 +380,12 @@ const jsonColumns = new Set([
   'supersedes',
   'verification',
 ]);
+function encode(table: Table, key: string, value: unknown) {
+  // Milestones store outcome as text. Only execution observations use a JSONB outcome.
+  return jsonColumns.has(key) || (table === 'execution_observations' && key === 'outcome')
+    ? JSON.stringify(value)
+    : value;
+}
 type Executor = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
 function decode(row: Record<string, unknown>) {
   return Object.fromEntries(
@@ -684,9 +689,7 @@ function repository(db: Executor): Transaction {
         'artifacts',
         'error_code',
       ] as const;
-      const values: unknown[] = keys.map((key) =>
-        jsonColumns.has(key) ? JSON.stringify(next[key]) : next[key],
-      );
+      const values = keys.map((key) => encode('execution_jobs', key, next[key]));
       values.push(
         previous.id,
         previous.project_id,
@@ -809,7 +812,7 @@ function repository(db: Executor): Transaction {
       const keys = columns[table]!.filter(
         (key) => !['work_kind', 'spike_ids', 'github_enabled'].includes(key) || record[key] !== undefined,
       );
-      const values = keys.map((key) => (jsonColumns.has(key) ? JSON.stringify(record[key]) : record[key]));
+      const values = keys.map((key) => encode(table, key, record[key]));
       const names = keys.map((key) => field(table, key));
       const conflict =
         table === 'idea_tickets' ||

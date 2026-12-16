@@ -125,6 +125,35 @@ export function registerMilestoneContractTests(name: string, factory: () => Prom
       },
     );
 
+    check('preserves the exact outcome across membership writes, retries and edits', async (f) => {
+      const outcome = 'Observe "snow" and rain.\nKeep C:\\world and 雪 intact.';
+      const { id } = await f.create({ outcome });
+      assert.equal((await f.get(id)).milestone.outcome, outcome);
+      for (let i = 0; i < 41; i++) {
+        const ticket = await f.ticket();
+        const retry = { idempotency_key: randomUUID() };
+        const assigned = await f.set(ticket.id, id, null, retry);
+        assert.equal((await f.storage.get('milestones', id))?.outcome, outcome);
+        if (i === 0) assert.deepEqual(await f.set(ticket.id, id, null, retry), assigned);
+      }
+      const { milestone } = await f.get(id);
+      assert.equal(milestone.progress.total, 41);
+      assert.equal(milestone.revision, 42);
+      assert.equal(milestone.outcome, outcome);
+      const literal = JSON.stringify('Keep these quotation marks');
+      await f.call(f.worker.id, 'milestone_update', {
+        milestone_id: id,
+        expected_revision: milestone.revision,
+        outcome: literal,
+      });
+      await f.call(f.worker.id, 'milestone_update', {
+        milestone_id: id,
+        expected_revision: milestone.revision + 1,
+        name: 'Renamed',
+      });
+      assert.equal((await f.get(id)).milestone.outcome, literal);
+    });
+
     check(
       'moves a single membership without changing claims, acceptance, queues or dependencies',
       async (f) => {
