@@ -66,7 +66,7 @@ import { effectiveReviewRoute } from './review-route.js';
 import { reviewProgressView } from './review-progress.js';
 import { eligibleReviewTargets, reviewReadiness } from './review-readiness.js';
 import { getSpike, spikeBudget, researchAdmission, deliveryOnly } from './research.js';
-import { serializeSuccessEnvelope } from './envelope.js';
+import { boundedJson, boundedSuccessEnvelope, responseByteLimit, responseText } from './envelope.js';
 import { timePhase, type TimingRecorder } from './server-timing.js';
 import { registerWake, evaluateWakes, wakeRegistration, claimWake, finishWake } from './wake-events.js';
 import { countReferenceTokens, queryExcerpt } from './tokens.js';
@@ -112,6 +112,10 @@ export interface ApplicationOptions {
   executionStatus?: ExecutionStatusProvider;
 }
 const LEASE_MS = 600_000;
+function historyBytes(value: unknown) {
+  const text = boundedJson(value);
+  return text === undefined ? Infinity : Buffer.byteLength(text) + 1;
+}
 const SUBMISSION_HISTORY_BYTES = 1024 * 1024;
 const CHECKPOINT_HISTORY_BYTES = 256 * 1024;
 const resumeChangeTypes = ['ticket.updated', 'ticket.invalidated', 'ticket.transitioned', 'ticket.linked'];
@@ -283,8 +287,11 @@ export class Application {
   async closeTokenAccounting() {
     await this.tokenAccounting?.close();
   }
-  private responseTokens(data: unknown) {
-    const count = this.countTokens(serializeSuccessEnvelope(data));
+  private responseTokens(data: unknown, optional = false) {
+    const text = optional ? boundedSuccessEnvelope(data, responseByteLimit) : responseText(data);
+    // An oversized optional group still has its retrieval notice in the required context.
+    if (text === undefined) return Infinity;
+    const count = this.countTokens(text);
     ensure(
       Number.isSafeInteger(count) && count >= 0,
       'INVALID_TOKEN_COUNT',
@@ -295,7 +302,7 @@ export class Application {
   private result(operation: Operation, value: unknown): unknown {
     const parsed = resultSchemas[operation].safeParse(value);
     ensure(parsed.success, 'INVALID_RESULT', 'The operation produced an invalid result.');
-    return JSON.parse(serializeSuccessEnvelope(parsed.data)).data;
+    return JSON.parse(responseText(parsed.data)).data;
   }
   private timestamp() {
     return this.now().toISOString();
@@ -6206,7 +6213,7 @@ export class Application {
       for (; items.length < input.limit; offset++) {
         const row = await read(offset);
         if (!row) return { items, has_more: false, next_offset: offset };
-        const rowBytes = Buffer.byteLength(JSON.stringify(row)) + 1;
+        const rowBytes = historyBytes(row);
         if (input.evidence_offset === undefined && bytes + rowBytes <= SUBMISSION_HISTORY_BYTES) {
           items.push(row);
           bytes += rowBytes;
@@ -6216,9 +6223,9 @@ export class Application {
         const start = input.evidence_offset ?? 0;
         const evidence: Submission['evidence'] = [];
         const page = { ...row, evidence };
-        bytes += Buffer.byteLength(JSON.stringify(page));
+        bytes += historyBytes(page) - 1;
         for (const item of row.evidence.slice(start)) {
-          const size = Buffer.byteLength(JSON.stringify(item)) + 1;
+          const size = historyBytes(item);
           if (bytes + size > SUBMISSION_HISTORY_BYTES) break;
           evidence.push(item);
           bytes += size;
@@ -6275,7 +6282,7 @@ export class Application {
         // Leave room for the envelope and binding. An oversized note travels alone and intact.
         let bytes = 256;
         for (const [index, note] of page.entries()) {
-          bytes += Buffer.byteLength(JSON.stringify(note)) + 1;
+          bytes += historyBytes(note);
           if (index > 0 && bytes > CHECKPOINT_HISTORY_BYTES) {
             page.length = index;
             break;
@@ -6842,7 +6849,7 @@ export class Application {
     let estimate = requiredTokens;
     for (const section of sections) {
       if (section.empty) continue;
-      const cost = this.responseTokens({ [section.name]: section.value });
+      const cost = this.responseTokens({ [section.name]: section.value }, true);
       sectionCosts.set(section.name, cost);
       const omitted = output.omitted.filter((omission) => omission.section !== section.name);
       let addedNotice: Omission | undefined;
@@ -6881,7 +6888,7 @@ export class Application {
       const oldNotice = output.omitted.find((omission) => omission.section === `${name}_more`);
       const oldNoticeCost = oldNotice ? this.responseTokens(oldNotice) : 0;
       const measure = (count: number) =>
-        this.responseTokens({ [name]: items.slice(0, count) }) -
+        this.responseTokens({ [name]: items.slice(0, count) }, true) -
         currentCost -
         oldNoticeCost +
         (oldNotice && count < fetched
@@ -6919,7 +6926,7 @@ export class Application {
       estimate += cost;
       candidates.push(output);
     }
-    if (candidates.length === 1 || this.responseTokens(response(output)) <= maxTokens) return output;
+    if (candidates.length === 1 || this.responseTokens(response(output), true) <= maxTokens) return output;
     // Section counts only estimate BPE joins; repair with a bounded search over whole-group prefixes.
     let best = candidates[0]!;
     let low = 1;
@@ -6927,7 +6934,7 @@ export class Application {
     while (low <= high) {
       const middle = Math.floor((low + high) / 2);
       const candidate = candidates[middle]!;
-      if (this.responseTokens(response(candidate)) <= maxTokens) {
+      if (this.responseTokens(response(candidate), true) <= maxTokens) {
         best = candidate;
         low = middle + 1;
       } else high = middle - 1;

@@ -5,7 +5,7 @@ import { DomainError, ensure } from './contracts.js';
 import { schemas, descriptions, readOperations, type Input, type Operation } from './schemas.js';
 import { toolOutputSchema, toolResultEnvelope } from './result-schemas.js';
 import { parseMcpProfile, profileOperations, type McpProfile } from './profiles.js';
-import { serializeSuccessEnvelope } from './envelope.js';
+import { boundedJson, responseText } from './envelope.js';
 import { readWorkerAdvice } from './worker-guidance.js';
 import defaultWorkerGuide from './worker-advice.json' with { type: 'json' };
 import { timePhase } from './server-timing.js';
@@ -96,7 +96,7 @@ export function createMcpServer(
     ensure(principal.scopes.has('ticketing:read'), 'INSUFFICIENT_SCOPE', 'ticketing:read scope is required.');
   function success(data: unknown) {
     const { text, structuredContent } = timePhase('serialization_ms', () => {
-      const text = serializeSuccessEnvelope(data);
+      const text = responseText(data);
       return { text, structuredContent: JSON.parse(text) };
     });
     app.recordReferenceTokens?.('result', text);
@@ -110,12 +110,25 @@ export function createMcpServer(
             'INTERNAL_ERROR',
             'The operation failed. Retry with the same idempotency key or contact the operator.',
           );
-    const structuredContent = {
+    let structuredContent = {
       ok: false,
       data: null,
       error: { code: safe.code, message: safe.message, details: safe.details as Record<string, any> },
     };
-    const text = timePhase('serialization_ms', () => JSON.stringify(structuredContent));
+    const text = timePhase('serialization_ms', () => {
+      const encoded = boundedJson(structuredContent);
+      if (encoded !== undefined) return encoded;
+      structuredContent = {
+        ok: false,
+        data: null,
+        error: {
+          code: safe.code,
+          message: 'Error details exceed the response limit. Contact the operator before retrying.',
+          details: {},
+        },
+      };
+      return JSON.stringify(structuredContent);
+    });
     app.recordReferenceTokens?.('result', text);
     return { isError: true, structuredContent, content: [{ type: 'text' as const, text }] };
   }
