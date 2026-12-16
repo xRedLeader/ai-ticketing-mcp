@@ -1,3 +1,4 @@
+import { fieldSamples } from './storage-health.js';
 import { timePhase } from '../server-timing.js';
 import pg from 'pg';
 import { readdir, readFile } from 'node:fs/promises';
@@ -814,6 +815,21 @@ export class PostgresStorage implements StorageAdapter {
       `SELECT count(*) FILTER(WHERE sent_at IS NULL)::float webhook_pending,count(*) FILTER(WHERE sent_at IS NULL AND last_error IS NOT NULL)::float webhook_failed,least(coalesce(sum(attempt_count),0),9007199254740991)::float webhook_attempts FROM outbound_deliveries`,
     );
     return result.rows[0] as { webhook_pending: number; webhook_failed: number; webhook_attempts: number };
+  }
+  async fieldSamples() {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      try {
+        await client.query("SET LOCAL statement_timeout='5s'");
+        await client.query("SET LOCAL lock_timeout='500ms'");
+        return await fieldSamples('postgres', async (sql) => (await client.query(sql)).rows[0]);
+      } finally {
+        await client.query('ROLLBACK');
+      }
+    } finally {
+      client.release();
+    }
   }
   async metrics() {
     const result = await this.pool.query(

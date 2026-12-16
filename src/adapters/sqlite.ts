@@ -1,3 +1,4 @@
+import { fieldSamples } from './storage-health.js';
 import { startTiming, timePhase } from '../server-timing.js';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { mkdirSync, realpathSync, existsSync, openSync, closeSync } from 'node:fs';
@@ -953,6 +954,10 @@ class SqliteStorage extends Handle implements StorageAdapter {
       webhook_failed: Number(row.webhook_failed),
       webhook_attempts: Math.min(Number.MAX_SAFE_INTEGER, Number(row.webhook_attempts)),
     };
+  }
+  async fieldSamples() {
+    this.open();
+    return fieldSamples('sqlite', async (sql) => this.db.prepare(sql).get()!);
   }
   async metrics() {
     this.open();

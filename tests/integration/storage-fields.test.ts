@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { checkStorageMonitor } from '../field-monitor.js';
 import { adapters } from './helpers.js';
 import { encode, decode } from '../../src/adapters/postgres.js';
 import { examples, schemaCheck } from '../storage-fixtures.js';
@@ -38,3 +39,5 @@ test('PostgreSQL field types match the migrated schema and round-trip via pg 50 
     await a.dispose();
   }
 });
+
+checkStorageMonitor('PostgreSQL', async () => adapters());

@@ -843,6 +843,8 @@ export interface Transaction extends Reader {
   remove<K extends Table>(table: K, id: string): Promise<void>;
 }
 export interface StorageAdapter extends Reader {
+  /** Optional content-free diagnostic, only used by the operator and background worker. */
+  fieldSamples?(): Promise<{ field: string; max_bytes: number; suspicious: number }[]>;
   /** False when the observed submission, route or attempt has already been replaced. */
   observeReviewProgress?(observation: ReviewProgressObservation): Promise<boolean>;
   publishReviewTarget?(target: ReviewHostTarget): Promise<void>;
