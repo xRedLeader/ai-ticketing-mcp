@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { digest } from '../src/digest.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +17,38 @@ import {
   serializeSuccessEnvelope,
 } from '../src/envelope.js';
 
+test('fingerprinting preserves existing canonical bytes without stringifying an oversized field', (t) => {
+  const text = 'x'.repeat(65535) + '😀' + '\n"\\雪'.repeat(50000) + '\ud800';
+  const expected = createHash('sha256')
+    .update(JSON.stringify({ a: [null, text, { a: false, b: 2 }], z: 1 }))
+    .digest('hex');
+  const stringify = JSON.stringify;
+  let largest = 0;
+  const spy = t.mock.method(JSON, 'stringify', (value: unknown) => {
+    if (typeof value === 'string') largest = Math.max(largest, value.length);
+    return stringify(value);
+  });
+  try {
+    assert.equal(digest({ z: 1, ignored: undefined, a: [null, text, { b: 2, a: false }] }), expected);
+  } finally {
+    spy.mock.restore();
+  }
+  assert.ok(largest <= 65536);
+});
+
 test('canonical limit counts escaping, UTF-8 and envelope bytes, and stops before later fields', () => {
+  assert.equal(
+    boundedSuccessEnvelope(
+      {
+        ['k'.repeat(responseByteLimit + 1)]: true,
+        get later() {
+          throw Error('visited past oversized key');
+        },
+      },
+      responseByteLimit,
+    ),
+    undefined,
+  );
   const special = '雪😀"\\\n';
   const n = responseByteLimit - Buffer.byteLength(serializeSuccessEnvelope(special));
   const exact = special + 'x'.repeat(n);

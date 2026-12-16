@@ -28,8 +28,9 @@ export function boundedJson(value: unknown, maxBytes = responseByteLimit): strin
   const tooLarge = Symbol();
   let remaining = maxBytes;
   try {
-    const text = JSON.stringify(value, (_key, item) => {
+    const text = JSON.stringify(value, function (key, item) {
       if (item !== undefined && typeof item !== 'function' && typeof item !== 'symbol') {
+        if (!Array.isArray(this)) remaining -= key.length;
         if (typeof item === 'string') remaining -= item.length + 2;
         else remaining--;
         if (remaining < 0) throw tooLarge;
