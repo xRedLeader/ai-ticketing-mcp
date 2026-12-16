@@ -16,6 +16,12 @@ An optional `rankedPages(reader, projectId, query, semantic)` can stream unique 
 
 `EmbeddingProvider` exposes its model/profile/dimensions and generates query/document vectors. The supplied HTTP implementation supports Ollama and OpenAI-compatible APIs. Document inputs are split into 6,000-character pieces; normalized mean pooling includes every piece in one document vector. This favors a small index over passage-level semantic precision. Changing the chunking algorithm requires a new profile and reindexing.
 
+### Storage field types
+
+The supplied adapters share a table and column map in [fields.ts](../src/adapters/fields.ts). Update it with every persisted field. Scope representation exceptions to their table. For example, `milestones.outcome` is text in PostgreSQL and a single JSON string in SQLite, while `execution_observations.outcome` holds structured JSON. Keep existing migrations immutable.
+
+The SQLite and PostgreSQL storage-field tests compare that map to migrated schemas and repeat each field's encode and decode cycle 50 times. Include a fixture for any new kind. Custom adapters may implement `fieldSamples()` for [worker diagnostics](operations.md#monitor-stored-values).
+
 ## Required storage guarantees
 
 - Optional managed branch dispatch advertises `branchDispatches: true` and adds `Tables.branch_dispatches`. Apply PostgreSQL `031_branch_dispatches.sql` / SQLite `023_branch_dispatches.sql`, map all fields and JSON `dispatch`, and reject deletion with `IMMUTABLE_BRANCH_DISPATCH`. Reservations, exact host/budget/claim fences, native launch and observed completion use the project transaction. Exhaustive table maps need the new key; adapters without the capability keep ordinary workflow behavior. Run `registerBranchDispatchContractTests` from `src/testing/branch-dispatch-contracts.ts`. See [parallel branches and verified joins](branch-dispatch.md).

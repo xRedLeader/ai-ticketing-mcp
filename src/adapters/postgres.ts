@@ -1,3 +1,4 @@
+import { fieldSamples } from './storage-health.js';
 import { timePhase } from '../server-timing.js';
 import pg from 'pg';
 import { readdir, readFile } from 'node:fs/promises';
@@ -36,387 +37,33 @@ import { milestoneProgress, milestoneProgressSql } from './milestones.js';
 import { nextReviewWatcher } from '../review-route.js';
 import { validateReviewTarget, validateReviewTargetCheck } from '../review-readiness.js';
 
-const knowledgeColumns = [
-  'id',
-  'project_id',
-  'title',
-  'body',
-  'kind',
-  'sources',
-  'fact',
-  'expires_at',
-  'supersedes',
-  'status',
-  'verification',
-  'revision',
-  'archived',
-  'actor_id',
-  'updated_at',
-];
-const columns: Record<Table, string[]> = {
-  branch_dispatches: [
-    'id',
-    'project_id',
-    'actor_id',
-    'claim_token',
-    'requirements_revision',
-    'capacity_id',
-    'budget_run_id',
-    'host_id',
-    'dispatch',
-  ],
-  research_spikes: [
-    'id',
-    'project_id',
-    'idea_id',
-    'question',
-    'time_budget_ms',
-    'first_claimed_at',
-    'findings',
-    'evidence',
-    'recommendation',
-    'completed_at',
-    'completed_by',
-  ],
-  ideas: [
-    'id',
-    'project_id',
-    'title',
-    'problem',
-    'proposal',
-    'why',
-    'status',
-    'revision',
-    'created_by',
-    'decided_by',
-    'rationale',
-    'created_at',
-    'updated_at',
-  ],
-  milestones: [
-    'id',
-    'project_id',
-    'name',
-    'outcome',
-    'exit_criteria',
-    'revision',
-    'created_at',
-    'updated_at',
-    'completed_at',
-    'completed_by',
-  ],
-  milestone_memberships: ['id', 'project_id', 'milestone_id'],
-  idea_tickets: ['id', 'project_id', 'idea_id', 'idea_revision', 'ticket_id', 'spike_ids'],
-  claim_handoffs: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'source_actor_id',
-    'recipient_id',
-    'source_claim_hash',
-    'requirements_revision',
-    'ticket_revision',
-  ],
-  artifact_retirements: [
-    'id',
-    'project_id',
-    'run_id',
-    'attempt_id',
-    'ticket_id',
-    'checkpoint_id',
-    'actor_id',
-    'requested_at',
-    'expires_at',
-    'size_bytes',
-    'sha256',
-    'root_identity',
-    'file_identity',
-  ],
-  execution_admissions: ['id', 'paused', 'actor_id', 'updated_at'],
-  execution_cancellations: [
-    'id',
-    'project_id',
-    'requested_by',
-    'requested_at',
-    'process_state',
-    'effects_state',
-    'reconciliation_note',
-    'reconciled_by',
-    'reconciled_at',
-  ],
-  wake_conditions: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'condition',
-    'deadline',
-    'cursor',
-    'revision',
-    'generation',
-    'observed',
-    'deadline_fired',
-    'pending',
-    'active',
-    'finished_token',
-    'updated_at',
-  ],
-  execution_controllers: ['id', 'owner_id', 'token', 'generation', 'expires_at'],
-  execution_attempts: [
-    'id',
-    'project_id',
-    'run_id',
-    'previous_attempt_id',
-    'ordinal',
-    'process_token',
-    'created_at',
-  ],
-  execution_observations: [
-    'id',
-    'project_id',
-    'run_id',
-    'attempt_id',
-    'sequence',
-    'controller_generation',
-    'kind',
-    'next_step',
-    'process_identity',
-    'outcome',
-    'created_at',
-  ],
-  execution_jobs: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'checkpoint_id',
-    'continuation_id',
-    'claim_token',
-    'requirements_revision',
-    'recipe_id',
-    'recipe_fingerprint',
-    'status',
-    'reservation_token',
-    'locked_until',
-    'started_at',
-    'finished_at',
-    'exit_code',
-    'signal',
-    'artifacts',
-    'error_code',
-    'created_at',
-  ],
-  continuations: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'run_id',
-    'checkpoint_id',
-    'requirements_revision',
-    'completion_condition',
-    'status',
-    'failure_reason',
-    'created_at',
-    'settled_at',
-  ],
-  outbound_deliveries: [
-    'id',
-    'event_id',
-    'project_id',
-    'body',
-    'target_fingerprint',
-    'attempt_count',
-    'next_attempt_at',
-    'locked_until',
-    'lock_token',
-    'sent_at',
-    'last_error',
-    'created_at',
-  ],
-  github_evidence: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'repository',
-    'pull_request_number',
-    'head_sha',
-    'observed_head_sha',
-    'status',
-    'requirements_revision',
-    'ticket_revision',
-    'checks',
-    'observed_at',
-  ],
-  actors: ['id', 'issuer', 'subject', 'name', 'kind', 'system_admin'],
-  projects: [
-    'github_enabled',
-    'id',
-    'key',
-    'name',
-    'instructions',
-    'policy',
-    'execution_hints',
-    'revision',
-    'ticket_seq',
-    'event_seq',
-    'created_at',
-    'scheduling_policy',
-    'reviewer_actor_id',
-  ],
-  members: ['id', 'project_id', 'actor_id', 'role'],
-  tickets: [
-    'work_kind',
-    'id',
-    'project_id',
-    'key',
-    'title',
-    'description',
-    'execution_hints',
-    'github_pull_request',
-    'status',
-    'priority',
-    'labels',
-    'capabilities',
-    'assignee_id',
-    'parent_id',
-    'revision',
-    'requirements_revision',
-    'created_by',
-    'approved_submission_id',
-    'created_at',
-    'updated_at',
-  ],
-  criteria: ['id', 'project_id', 'ticket_id', 'text', 'position'],
-  links: ['id', 'project_id', 'source_id', 'target_id', 'kind'],
-  notes: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'kind',
-    'body',
-    'blocking',
-    'answer_to',
-    'metadata',
-    'ticket_revision',
-    'created_at',
-  ],
-  claims: ['id', 'project_id', 'ticket_id', 'actor_id', 'token', 'expires_at', 'execution'],
-  submissions: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'requirements_revision',
-    'evidence',
-    'summary',
-    'requirements_snapshot',
-    'ticket_revision',
-    'created_at',
-  ],
-  reviews: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'submission_id',
-    'actor_id',
-    'decision',
-    'feedback',
-    'ticket_revision',
-    'created_at',
-  ],
-  knowledge: knowledgeColumns,
-  knowledge_revisions: [...knowledgeColumns, 'knowledge_id'],
-  knowledge_promotions: [
-    'id',
-    'project_id',
-    'source_project_id',
-    'source_knowledge_id',
-    'source_revision',
-    'fact',
-    'actor_id',
-    'created_at',
-    'withdrawn_by',
-    'withdrawn_at',
-  ],
-  events: ['id', 'project_id', 'seq', 'actor_id', 'type', 'entity_id', 'data', 'created_at'],
-  receipts: ['id', 'project_id', 'actor_id', 'operation', 'input_hash', 'result', 'created_at'],
-  jobs: [
-    'id',
-    'project_id',
-    'entity_id',
-    'kind',
-    'revision',
-    'attempts',
-    'available_at',
-    'locked_until',
-    'lock_token',
-    'last_error',
-  ],
-};
-const jsonColumns = new Set([
-  'dispatch',
-  'exit_criteria',
-  'spike_ids',
-  'condition',
-  'observed',
-  'pending',
-  'active',
-  'process_identity',
-  'artifacts',
-  'completion_condition',
-  'metadata',
-  'evidence',
-  'data',
-  'result',
-  'requirements_snapshot',
-  'execution_hints',
-  'execution',
-  'github_pull_request',
-  'checks',
-  'sources',
-  'fact',
-  'supersedes',
-  'verification',
-]);
-function encode(table: Table, key: string, value: unknown) {
-  // Milestones store outcome as text. Only execution observations use a JSONB outcome.
-  return jsonColumns.has(key) || (table === 'execution_observations' && key === 'outcome')
-    ? JSON.stringify(value)
-    : value;
+import { columns, writeColumns, omittedField, fieldType } from './fields.js';
+
+export function encode(table: Table, key: string, value: unknown) {
+  return fieldType(table, key) === 'jsonb' ? JSON.stringify(value) : value;
 }
 type Executor = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
-function decode(row: Record<string, unknown>) {
+export function decode(table: Table, row: Record<string, unknown>) {
   return Object.fromEntries(
     Object.entries(row)
-      .filter(
-        ([key, value]) =>
-          !(
-            (key === 'work_kind' && value === 'delivery') ||
-            (key === 'spike_ids' && Array.isArray(value) && !value.length)
-          ) &&
-          (![
-            'execution_hints',
-            'execution',
-            'github_pull_request',
-            'scheduling_policy',
-            'reviewer_actor_id',
-          ].includes(key) ||
-            value !== null),
-      )
+      .filter(([key, value]) => !omittedField(table, key, value))
       .map(([key, value]) => [
         key,
         value instanceof Date
           ? value.toISOString()
-          : key === 'seq' ||
-              key === 'event_seq' ||
-              key === 'after_event_seq' ||
-              key === 'cursor' ||
-              (key === 'exit_code' && value !== null)
+          : value !== null && columns[table].includes(key) && fieldType(table, key) === 'int8'
             ? Number(value)
             : value,
       ]),
+  );
+}
+
+function reviewRow(row: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [
+      key,
+      value instanceof Date ? value.toISOString() : key === 'after_event_seq' ? Number(value) : value,
+    ]),
   );
 }
 function translate(error: unknown): never {
@@ -440,7 +87,7 @@ function repository(db: Executor): Transaction {
           ticketId,
         ])
       ).rows[0];
-      return row ? (decode(row) as unknown as ReviewProgressRecord) : null;
+      return row ? (reviewRow(row) as unknown as ReviewProgressRecord) : null;
     },
     async setReviewProgress(progress) {
       await db.query(
@@ -475,7 +122,7 @@ function repository(db: Executor): Transaction {
             projectId ?? null,
           ],
         )
-      ).rows.map(decode) as unknown as ReviewHostTarget[];
+      ).rows.map(reviewRow) as unknown as ReviewHostTarget[];
     },
     async reviewTargetChecks(projectId, targets) {
       return (
@@ -483,7 +130,7 @@ function repository(db: Executor): Transaction {
           'SELECT * FROM review_target_checks WHERE project_id=$1 AND ($2::text[] IS NULL OR target=ANY($2::text[])) ORDER BY target LIMIT 101',
           [projectId, targets ?? null],
         )
-      ).rows.map(decode) as unknown as ReviewTargetCheck[];
+      ).rows.map(reviewRow) as unknown as ReviewTargetCheck[];
     },
     async setReviewTarget(target, heartbeat = false) {
       validateReviewTarget(target);
@@ -525,7 +172,7 @@ function repository(db: Executor): Transaction {
     async reviewWatchers(projectId) {
       return (
         await runQuery('SELECT * FROM review_watchers WHERE project_id=$1 ORDER BY source', [projectId])
-      ).rows.map(decode) as unknown as ReviewWatcher[];
+      ).rows.map(reviewRow) as unknown as ReviewWatcher[];
     },
     async setReviewWatcher(incoming) {
       if (incoming.source === 'shared' && incoming.state === 'healthy') {
@@ -542,7 +189,7 @@ function repository(db: Executor): Transaction {
           incoming.source,
         ])
       ).rows[0];
-      const next = nextReviewWatcher(row ? (decode(row) as unknown as ReviewWatcher) : null, incoming);
+      const next = nextReviewWatcher(row ? (reviewRow(row) as unknown as ReviewWatcher) : null, incoming);
       await runQuery(
         'INSERT INTO review_watchers(project_id,source,instance_id,reviewer_id,authority,state,observed_at,generation,active,conflict_at,issue,operation_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT(project_id,source) DO UPDATE SET instance_id=excluded.instance_id,reviewer_id=excluded.reviewer_id,authority=excluded.authority,state=excluded.state,observed_at=excluded.observed_at,generation=excluded.generation,active=excluded.active,conflict_at=excluded.conflict_at,issue=excluded.issue,operation_id=excluded.operation_id',
         [
@@ -572,7 +219,7 @@ function repository(db: Executor): Transaction {
     async reviewDispatch(projectId) {
       const row = (await runQuery('SELECT * FROM review_dispatches WHERE project_id=$1', [projectId]))
         .rows[0];
-      return row ? (decode(row) as unknown as ReviewDispatch) : null;
+      return row ? (reviewRow(row) as unknown as ReviewDispatch) : null;
     },
     async reviewDispatches(limit, afterProjectId) {
       ensure(
@@ -587,7 +234,7 @@ function repository(db: Executor): Transaction {
               'SELECT * FROM review_dispatches WHERE project_id>$1 ORDER BY project_id LIMIT $2',
               [afterProjectId, limit],
             );
-      return rows.rows.map(decode) as unknown as ReviewDispatch[];
+      return rows.rows.map(reviewRow) as unknown as ReviewDispatch[];
     },
     async setReviewDispatch(
       projectId,
@@ -669,7 +316,9 @@ function repository(db: Executor): Transaction {
     },
     async lockExecutionController() {
       const result = await runQuery("SELECT * FROM execution_controllers WHERE id='execution' FOR UPDATE");
-      return result.rows[0] ? (decode(result.rows[0]) as unknown as Tables['execution_controllers']) : null;
+      return result.rows[0]
+        ? (decode('execution_controllers', result.rows[0]) as unknown as Tables['execution_controllers'])
+        : null;
     },
     async compareExecutionRun(previous, next) {
       ensure(
@@ -730,7 +379,7 @@ function repository(db: Executor): Transaction {
         `SELECT q.* FROM notes q WHERE q.project_id=$1 AND q.ticket_id=$2 AND q.kind='question' AND q.blocking=$3 AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.answer_to=q.id AND a.kind='answer') ORDER BY q.created_at,q.id LIMIT $4 OFFSET $5`,
         [projectId, ticketId, blocking, limit, offset],
       );
-      return result.rows.map(decode) as unknown as Note[];
+      return result.rows.map((row) => decode('notes', row)) as unknown as Note[];
     },
     async workCandidates(
       projectId,
@@ -760,7 +409,7 @@ function repository(db: Executor): Transaction {
         `SELECT t.* FROM tickets t WHERE t.project_id=$1 AND t.work_kind='delivery' AND t.status IN ('ready','in_progress') AND (t.assignee_id IS NULL OR t.assignee_id=$2) AND t.capabilities <@ $3::text[] AND t.labels @> $4::text[] AND NOT EXISTS(SELECT 1 FROM claims c WHERE c.ticket_id=t.id AND c.expires_at>$5) AND NOT EXISTS(SELECT 1 FROM links l JOIN tickets prerequisite ON prerequisite.id=l.source_id WHERE l.target_id=t.id AND l.kind='blocks' AND prerequisite.status<>'done') AND NOT EXISTS(SELECT 1 FROM notes q WHERE q.ticket_id=t.id AND q.kind='question' AND q.blocking AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.answer_to=q.id AND a.kind='answer')) ORDER BY ${order} LIMIT $6 OFFSET $7`,
         [projectId, actorId, capabilities, labels, now, limit, offset],
       );
-      return result.rows.map(decode) as unknown as Tables['tickets'][];
+      return result.rows.map((row) => decode('tickets', row)) as unknown as Tables['tickets'][];
     },
     async get<K extends Table>(table: K, id: string) {
       const rows = await this.find(table, { where: { id } as Query<Tables[K]>['where'], limit: 1 });
@@ -804,14 +453,12 @@ function repository(db: Executor): Transaction {
         `SELECT * FROM "${table}"${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}${order ? ` ORDER BY ${order}` : ''} LIMIT $${values.length - 1} OFFSET $${values.length}`,
         values,
       );
-      return result.rows.map(decode) as unknown as Tables[K][];
+      return result.rows.map((row) => decode(table, row)) as unknown as Tables[K][];
     },
     async put<K extends Table>(table: K, value: Tables[K]) {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
       const record = value as unknown as Record<string, unknown>;
-      const keys = columns[table]!.filter(
-        (key) => !['work_kind', 'spike_ids', 'github_enabled'].includes(key) || record[key] !== undefined,
-      );
+      const keys = writeColumns(table, record);
       const values = keys.map((key) => encode(table, key, record[key]));
       const names = keys.map((key) => field(table, key));
       const conflict =
@@ -1086,7 +733,7 @@ export class PostgresStorage implements StorageAdapter {
       `UPDATE jobs SET locked_until=now()+($2 * interval '1 millisecond'), lock_token=$3 WHERE id IN (SELECT id FROM jobs WHERE available_at<=now() AND attempts<$4 AND (locked_until IS NULL OR locked_until<now()) ORDER BY available_at,id FOR UPDATE SKIP LOCKED LIMIT $1) RETURNING *`,
       [limit, leaseMs, randomUUID(), MAX_INDEX_JOB_ATTEMPTS],
     );
-    return result.rows.map(decode) as unknown as Job[];
+    return result.rows.map((row) => decode('jobs', row)) as unknown as Job[];
   }
   async finishJob(job: Job, error?: string) {
     if (!error) {
@@ -1133,7 +780,7 @@ export class PostgresStorage implements StorageAdapter {
       `UPDATE outbound_deliveries SET locked_until=now()+($3 * interval '1 millisecond'), lock_token=gen_random_uuid(), attempt_count=least(attempt_count::bigint+1,2147483647)::integer WHERE id IN (SELECT id FROM outbound_deliveries WHERE target_fingerprint=$1 AND sent_at IS NULL AND next_attempt_at<=now() AND (locked_until IS NULL OR locked_until<=now()) ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT $2) RETURNING *`,
       [targetFingerprint, limit, leaseMs],
     );
-    return result.rows.map(decode) as unknown as OutboundDelivery[];
+    return result.rows.map((row) => decode('outbound_deliveries', row)) as unknown as OutboundDelivery[];
   }
   async finishDelivery(delivery: OutboundDelivery, outcome: DeliveryOutcome): Promise<void> {
     if (!delivery.lock_token) return;
@@ -1159,6 +806,21 @@ export class PostgresStorage implements StorageAdapter {
       `SELECT count(*) FILTER(WHERE sent_at IS NULL)::float webhook_pending,count(*) FILTER(WHERE sent_at IS NULL AND last_error IS NOT NULL)::float webhook_failed,least(coalesce(sum(attempt_count),0),9007199254740991)::float webhook_attempts FROM outbound_deliveries`,
     );
     return result.rows[0] as { webhook_pending: number; webhook_failed: number; webhook_attempts: number };
+  }
+  async fieldSamples() {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN READ ONLY');
+      try {
+        await client.query("SET LOCAL statement_timeout='5s'");
+        await client.query("SET LOCAL lock_timeout='500ms'");
+        return await fieldSamples('postgres', async (sql) => (await client.query(sql)).rows[0]);
+      } finally {
+        await client.query('ROLLBACK');
+      }
+    } finally {
+      client.release();
+    }
   }
   async metrics() {
     const result = await this.pool.query(

@@ -158,6 +158,8 @@ Handle `VERSION_CONFLICT` by rereading and reconciling; `CLAIM_EXPIRED` by recla
 
 Lists allow up to 100 records, batches 50 tickets, and HTTP request bodies 4 MiB. Graph traversal is bounded to 10,000 reachable tickets and fails explicitly above that limit. Evidence, notes, knowledge, and criteria have schema-advertised size limits. Notes and reviews are durable; the initial version has no hard-delete tool or automatic audit retention policy.
 
+Each canonical tool response envelope has a 4 MiB UTF-8 limit including JSON escaping. The SDK also sends structured content, so total wire size can be larger. Database reads and application objects can consume additional memory. On `RESPONSE_TOO_LARGE`, request fewer items or a narrower record. If a single item exceeds the limit, contact the operator. The server checks new mutation results before committing. For a previously committed operation, keep the original idempotency key and reconcile the stored result.
+
 Historical checkpoints have their own search documents and `ticketing://checkpoint/{project_id}/{id}` resources. Coverage counts are timestamped snapshots cached for at most five seconds; authorization and source-revision checks are never served from that cache.
 
 Submissions preserve an immutable snapshot of the title, description, and criterion text alongside evidence. Later requirement edits cannot erase what an earlier reviewer approved. The snapshot is null only for records predating the snapshot migration. `ticket_list` accepts `parent_id` to discover child work; context reports incomplete children separately from execution blockers.

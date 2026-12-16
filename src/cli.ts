@@ -109,8 +109,28 @@ async function capture(env: NodeJS.ProcessEnv) {
 async function main() {
   if (command === 'help') {
     process.stdout.write(
-      `ai-ticketing commands:\n  migrate                 Apply migrations and prepare the configured search profile\n  actor --issuer --subject --name --kind [--admin]   Register an identity (trusted operator)\n  call --actor ID --operation NAME --input-file FILE   Execute as a trusted local operator\n  call --url URL --token-env ACCESS_TOKEN --operation NAME --input-file FILE   Authenticated remote call\n  serve                   Serve authenticated HTTP MCP\n  stdio [--profile NAME]  Local MCP; worker (default), executor, planner, reviewer, researcher, full (actor required outside SQLite)\n  worker [--once]          Process durable indexing and configured webhook deliveries\n  reindex --actor ID --project ID   Rebuild project search indexes\n  inspect --actor ID --project ID   Inspect project and queue metrics\n  profile-capacity         Check shared capture quota and disk headroom (read-only)\n  profile-report --input DIR --output FILE   Analyze captured MCP traffic offline\n  profile-rollup --input DIR --checkpoint FILE --output FILE   Roll up closed runs offline\n  workflow-usage-report --sqlite SNAPSHOT --ledger FILE --output FILE   Attribute recorded usage offline\n\nUse --sqlite PATH for local storage; SQLite stdio initializes its agent and indexing automatically.\nUse --input JSON instead of --input-file for short inputs. Secrets belong in environment variables.\nSet MCP_PROFILE_CAPTURE=true to opt in to sensitive local diagnostic capture. Raw payloads stay local without model-visible output.\n`,
+      `ai-ticketing commands:\n  storage-check           Report content-free storage anomalies\n  verify-copy --sqlite DB  Check a SQLite snapshot against PostgreSQL DATABASE_URL\n  migrate                 Apply migrations and prepare the configured search profile\n  actor --issuer --subject --name --kind [--admin]   Register an identity (trusted operator)\n  call --actor ID --operation NAME --input-file FILE   Execute as a trusted local operator\n  call --url URL --token-env ACCESS_TOKEN --operation NAME --input-file FILE   Authenticated remote call\n  serve                   Serve authenticated HTTP MCP\n  stdio [--profile NAME]  Local MCP; worker (default), executor, planner, reviewer, researcher, full (actor required outside SQLite)\n  worker [--once]          Process durable indexing and configured webhook deliveries\n  reindex --actor ID --project ID   Rebuild project search indexes\n  inspect --actor ID --project ID   Inspect project and queue metrics\n  profile-capacity         Check shared capture quota and disk headroom (read-only)\n  profile-report --input DIR --output FILE   Analyze captured MCP traffic offline\n  profile-rollup --input DIR --checkpoint FILE --output FILE   Roll up closed runs offline\n  workflow-usage-report --sqlite SNAPSHOT --ledger FILE --output FILE   Attribute recorded usage offline\n\nUse --sqlite PATH for local storage; SQLite stdio initializes its agent and indexing automatically.\nUse --input JSON instead of --input-file for short inputs. Secrets belong in environment variables.\nSet MCP_PROFILE_CAPTURE=true to opt in to sensitive local diagnostic capture. Raw payloads stay local without model-visible output.\n`,
     );
+    return;
+  }
+  if (command === 'verify-copy') {
+    ensure(
+      values.sqlite?.trim() && process.env.DATABASE_URL,
+      'INVALID_INPUT',
+      'verify-copy requires a SQLite backup via --sqlite and target DATABASE_URL.',
+    );
+    const { DatabaseSync } = await import('node:sqlite');
+    const { default: pg } = await import('pg');
+    const { verifyCopy } = await import('./verify-copy.js');
+    const local = new DatabaseSync(values.sqlite!, { readOnly: true });
+    const target = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    try {
+      await target.connect();
+      print(await verifyCopy(local, target));
+    } finally {
+      local.close();
+      await target.end();
+    }
     return;
   }
   if (command === 'profile-report') {
@@ -292,6 +312,18 @@ async function main() {
       });
       return;
     }
+    if (command === 'storage-check') {
+      ensure(
+        app.storage.fieldSamples,
+        'UNSUPPORTED_STORAGE_CHECK',
+        'This adapter does not support storage checks.',
+      );
+      const { storageReport } = await import('./adapters/storage-health.js');
+      const report = storageReport(await app.storage.fieldSamples());
+      print(report);
+      if (report.warnings.length) process.exitCode = 2;
+      return;
+    }
     if (command === 'worker') {
       let stopped = false;
       const stop = () => {
@@ -327,7 +359,13 @@ async function main() {
           stopped = true;
         }
       };
+      const { startStorageMonitor } = await import('./adapters/storage-health.js');
+      const stopMonitor =
+        !values.once && app.storage.fieldSamples
+          ? startStorageMonitor(app.storage, (report) => process.stderr.write(JSON.stringify(report) + '\n'))
+          : undefined;
       const results = await Promise.allSettled([run(index), run(() => app.deliverOnce())]);
+      await stopMonitor?.();
       const failed = results.find((result) => result.status === 'rejected');
       if (failed?.status === 'rejected') throw failed.reason;
       return;

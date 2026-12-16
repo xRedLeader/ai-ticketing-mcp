@@ -1,3 +1,7 @@
+import { DatabaseSync } from 'node:sqlite';
+import { resolve } from 'node:path';
+import { readSqliteMigrations } from '../../src/hot-reload-sqlite.js';
+import { verifyCopy } from '../../src/verify-copy.js';
 import { it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -202,5 +206,45 @@ it('rejects absent migration history and incomplete core schemas on either datab
       for (const client of clients) await client.query(`ALTER TABLE hidden_${name} RENAME TO ${name}`);
     }
     assert.equal((await verifyRestore(source, restored)).verified, true);
+  });
+});
+
+it('compares decoded SQLite values to PostgreSQL and rejects copied storage quotes and missing rows', async () => {
+  await databases(async (_, target) => {
+    const local = new DatabaseSync(':memory:');
+    try {
+      for (const m of await readSqliteMigrations(resolve('dist/cli.js')))
+        local.exec(Buffer.from(m.bytes, 'base64').toString());
+      const project = randomUUID(),
+        id = randomUUID(),
+        now = '2026-12-16T12:00:00.000Z';
+      const value = '"literal" 雪 \\ folder';
+      local
+        .prepare(
+          "INSERT INTO projects(id,key,name,policy,revision,created_at) VALUES(?, 'MIG','Copy','self',1,?)",
+        )
+        .run(project, now);
+      await target.query(
+        "INSERT INTO projects(id,key,name,policy,revision,created_at) VALUES($1,'MIG','Copy','self',1,$2)",
+        [project, now],
+      );
+      local
+        .prepare(
+          "INSERT INTO milestones(id,project_id,name,outcome,exit_criteria,revision,created_at,updated_at) VALUES(?,?,'M',?,?,1,?,?)",
+        )
+        .run(id, project, JSON.stringify(value), '["ready"]', now, now);
+      await assert.rejects(verifyCopy(local, target), /Missing row in milestones/);
+      await target.query(
+        "INSERT INTO milestones(id,project_id,name,outcome,exit_criteria,revision,created_at,updated_at) VALUES($1,$2,'M',$3,$4,1,$5,$5)",
+        [id, project, JSON.stringify(value), '["ready"]', now],
+      );
+      await assert.rejects(verifyCopy(local, target), /Logical value mismatch in milestones.outcome/);
+      await target.query('UPDATE milestones SET outcome=$1 WHERE id=$2', [value, id]);
+      assert.equal((await verifyCopy(local, target)).verified, true);
+      local.exec('DELETE FROM milestones');
+      await assert.rejects(verifyCopy(local, target), /Extra row in milestones/);
+    } finally {
+      local.close();
+    }
   });
 });
