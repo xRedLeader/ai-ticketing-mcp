@@ -39,395 +39,49 @@ import { milestoneProgress, milestoneProgressSql } from './milestones.js';
 import { nextReviewWatcher } from '../review-route.js';
 import { validateReviewTarget, validateReviewTargetCheck } from '../review-readiness.js';
 
-const knowledgeColumns = [
-  'id',
-  'project_id',
-  'title',
-  'body',
-  'kind',
-  'sources',
-  'fact',
-  'expires_at',
-  'supersedes',
-  'status',
-  'verification',
-  'revision',
-  'archived',
-  'actor_id',
-  'updated_at',
-];
-const columns: Record<Table, string[]> = {
-  branch_dispatches: [
-    'id',
-    'project_id',
-    'actor_id',
-    'claim_token',
-    'requirements_revision',
-    'capacity_id',
-    'budget_run_id',
-    'host_id',
-    'dispatch',
-  ],
-  research_spikes: [
-    'id',
-    'project_id',
-    'idea_id',
-    'question',
-    'time_budget_ms',
-    'first_claimed_at',
-    'findings',
-    'evidence',
-    'recommendation',
-    'completed_at',
-    'completed_by',
-  ],
-  ideas: [
-    'id',
-    'project_id',
-    'title',
-    'problem',
-    'proposal',
-    'why',
-    'status',
-    'revision',
-    'created_by',
-    'decided_by',
-    'rationale',
-    'created_at',
-    'updated_at',
-  ],
-  milestones: [
-    'id',
-    'project_id',
-    'name',
-    'outcome',
-    'exit_criteria',
-    'revision',
-    'created_at',
-    'updated_at',
-    'completed_at',
-    'completed_by',
-  ],
-  milestone_memberships: ['id', 'project_id', 'milestone_id'],
-  idea_tickets: ['id', 'project_id', 'idea_id', 'idea_revision', 'ticket_id', 'spike_ids'],
-  claim_handoffs: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'source_actor_id',
-    'recipient_id',
-    'source_claim_hash',
-    'requirements_revision',
-    'ticket_revision',
-  ],
-  artifact_retirements: [
-    'id',
-    'project_id',
-    'run_id',
-    'attempt_id',
-    'ticket_id',
-    'checkpoint_id',
-    'actor_id',
-    'requested_at',
-    'expires_at',
-    'size_bytes',
-    'sha256',
-    'root_identity',
-    'file_identity',
-  ],
-  execution_admissions: ['id', 'paused', 'actor_id', 'updated_at'],
-  execution_cancellations: [
-    'id',
-    'project_id',
-    'requested_by',
-    'requested_at',
-    'process_state',
-    'effects_state',
-    'reconciliation_note',
-    'reconciled_by',
-    'reconciled_at',
-  ],
-  wake_conditions: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'condition',
-    'deadline',
-    'cursor',
-    'revision',
-    'generation',
-    'observed',
-    'deadline_fired',
-    'pending',
-    'active',
-    'finished_token',
-    'updated_at',
-  ],
-  execution_controllers: ['id', 'owner_id', 'token', 'generation', 'expires_at'],
-  execution_attempts: [
-    'id',
-    'project_id',
-    'run_id',
-    'previous_attempt_id',
-    'ordinal',
-    'process_token',
-    'created_at',
-  ],
-  execution_observations: [
-    'id',
-    'project_id',
-    'run_id',
-    'attempt_id',
-    'sequence',
-    'controller_generation',
-    'kind',
-    'next_step',
-    'process_identity',
-    'outcome',
-    'created_at',
-  ],
-  execution_jobs: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'checkpoint_id',
-    'continuation_id',
-    'claim_token',
-    'requirements_revision',
-    'recipe_id',
-    'recipe_fingerprint',
-    'status',
-    'reservation_token',
-    'locked_until',
-    'started_at',
-    'finished_at',
-    'exit_code',
-    'signal',
-    'artifacts',
-    'error_code',
-    'created_at',
-  ],
-  continuations: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'run_id',
-    'checkpoint_id',
-    'requirements_revision',
-    'completion_condition',
-    'status',
-    'failure_reason',
-    'created_at',
-    'settled_at',
-  ],
-  actors: ['id', 'issuer', 'subject', 'name', 'kind', 'system_admin'],
-  projects: [
-    'github_enabled',
-    'id',
-    'key',
-    'name',
-    'instructions',
-    'policy',
-    'revision',
-    'ticket_seq',
-    'event_seq',
-    'created_at',
-    'execution_hints',
-    'scheduling_policy',
-    'reviewer_actor_id',
-  ],
-  members: ['id', 'project_id', 'actor_id', 'role'],
-  tickets: [
-    'work_kind',
-    'id',
-    'project_id',
-    'key',
-    'title',
-    'description',
-    'status',
-    'priority',
-    'labels',
-    'capabilities',
-    'assignee_id',
-    'parent_id',
-    'revision',
-    'requirements_revision',
-    'created_by',
-    'approved_submission_id',
-    'created_at',
-    'updated_at',
-    'execution_hints',
-    'github_pull_request',
-  ],
-  criteria: ['id', 'project_id', 'ticket_id', 'text', 'position'],
-  links: ['id', 'project_id', 'source_id', 'target_id', 'kind'],
-  notes: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'kind',
-    'body',
-    'blocking',
-    'answer_to',
-    'metadata',
-    'ticket_revision',
-    'created_at',
-  ],
-  claims: ['id', 'project_id', 'ticket_id', 'actor_id', 'token', 'expires_at', 'execution'],
-  submissions: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'requirements_revision',
-    'evidence',
-    'summary',
-    'requirements_snapshot',
-    'ticket_revision',
-    'created_at',
-  ],
-  reviews: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'submission_id',
-    'actor_id',
-    'decision',
-    'feedback',
-    'ticket_revision',
-    'created_at',
-  ],
-  knowledge: knowledgeColumns,
-  knowledge_revisions: [...knowledgeColumns, 'knowledge_id'],
-  knowledge_promotions: [
-    'id',
-    'project_id',
-    'source_project_id',
-    'source_knowledge_id',
-    'source_revision',
-    'fact',
-    'actor_id',
-    'created_at',
-    'withdrawn_by',
-    'withdrawn_at',
-  ],
-  events: ['id', 'project_id', 'seq', 'actor_id', 'type', 'entity_id', 'data', 'created_at'],
-  receipts: ['id', 'project_id', 'actor_id', 'operation', 'input_hash', 'result', 'created_at'],
-  jobs: [
-    'id',
-    'project_id',
-    'entity_id',
-    'kind',
-    'revision',
-    'attempts',
-    'available_at',
-    'locked_until',
-    'lock_token',
-    'last_error',
-  ],
-  outbound_deliveries: [
-    'id',
-    'event_id',
-    'project_id',
-    'body',
-    'target_fingerprint',
-    'attempt_count',
-    'next_attempt_at',
-    'locked_until',
-    'lock_token',
-    'sent_at',
-    'last_error',
-    'created_at',
-  ],
-  github_evidence: [
-    'id',
-    'project_id',
-    'ticket_id',
-    'actor_id',
-    'repository',
-    'pull_request_number',
-    'head_sha',
-    'observed_head_sha',
-    'status',
-    'requirements_revision',
-    'ticket_revision',
-    'checks',
-    'observed_at',
-  ],
-};
-const json = new Set([
-  'dispatch',
-  'exit_criteria',
-  'spike_ids',
-  'condition',
-  'observed',
-  'pending',
-  'active',
-  'process_identity',
-  'outcome',
-  'artifacts',
-  'completion_condition',
-  'labels',
-  'capabilities',
-  'metadata',
-  'evidence',
-  'requirements_snapshot',
-  'execution_hints',
-  'execution',
-  'github_pull_request',
-  'checks',
-  'sources',
-  'fact',
-  'supersedes',
-  'verification',
-  'data',
-  'result',
-]);
-const booleans = new Set([
-  'system_admin',
-  'blocking',
-  'archived',
-  'paused',
-  'deadline_fired',
-  'github_enabled',
-]);
-function encode(key: string, value: unknown): SQLInputValue {
+import { columns, fieldType, sqliteJson } from './fields.js';
+
+export function encode(table: Table, key: string, value: unknown): SQLInputValue {
   if (value === undefined) return null;
-  if (json.has(key))
-    return value === null &&
-      (key === 'execution_hints' || key === 'requirements_snapshot' || key === 'github_pull_request')
-      ? null
-      : JSON.stringify(value);
+  if (sqliteJson(table, key)) {
+    if (
+      value === null &&
+      ((key === 'execution_hints' && (table === 'tickets' || table === 'projects')) ||
+        (table === 'submissions' && key === 'requirements_snapshot') ||
+        (table === 'tickets' && key === 'github_pull_request'))
+    )
+      return null;
+    return JSON.stringify(value);
+  }
   if (value === null) return null;
-  if (booleans.has(key)) return value ? 1 : 0;
-  return value as SQLInputValue;
+  return fieldType(table, key) === 'bool' ? Number(value) : (value as SQLInputValue);
 }
-function decode(row: Record<string, unknown>) {
+export function decode(table: Table, row: Record<string, unknown>) {
   return Object.fromEntries(
-    Object.entries(row).flatMap(([key, value]) =>
-      (key === 'work_kind' && value === 'delivery') ||
-      (key === 'spike_ids' && value === '[]') ||
-      ((key === 'execution_hints' ||
-        key === 'execution' ||
-        key === 'github_pull_request' ||
-        key === 'scheduling_policy' ||
-        key === 'reviewer_actor_id') &&
-        value === null)
-        ? []
-        : [
-            [
-              key,
-              json.has(key) && typeof value === 'string'
-                ? JSON.parse(value)
-                : booleans.has(key)
-                  ? value === 1
-                  : value,
-            ],
-          ],
-    ),
+    Object.entries(row).flatMap(([key, value]) => {
+      if (
+        (table === 'tickets' && key === 'work_kind' && value === 'delivery') ||
+        (table === 'idea_tickets' && key === 'spike_ids' && value === '[]') ||
+        (value === null &&
+          ((table === 'projects' &&
+            ['execution_hints', 'scheduling_policy', 'reviewer_actor_id'].includes(key)) ||
+            (table === 'tickets' && ['execution_hints', 'github_pull_request'].includes(key)) ||
+            (table === 'claims' && key === 'execution')))
+      )
+        return [];
+      // A newer additive schema may return extra columns to an older reader.
+      if (!columns[table].includes(key)) return [[key, value]];
+      return [
+        [
+          key,
+          sqliteJson(table, key) && typeof value === 'string'
+            ? JSON.parse(value)
+            : fieldType(table, key) === 'bool'
+              ? value === 1
+              : value,
+        ],
+      ];
+    }),
   );
 }
 function page(limit: number, offset: number) {
@@ -500,7 +154,7 @@ function repository(db: DatabaseSync): Transaction {
           reviewerId,
         )
         .map((row) => ({
-          ...decode(row),
+          ...row,
           provision_workspaces: row.provision_workspaces === 1,
         })) as unknown as ReviewHostTarget[];
     },
@@ -510,7 +164,7 @@ function repository(db: DatabaseSync): Transaction {
         'SELECT * FROM review_target_checks WHERE project_id=? AND (? IS NULL OR target IN (SELECT value FROM json_each(?))) ORDER BY target LIMIT 101',
       )
         .all(projectId, selected, selected)
-        .map(decode) as unknown as ReviewTargetCheck[];
+        .map((row) => ({ ...row })) as unknown as ReviewTargetCheck[];
     },
     async setReviewTarget(target, heartbeat = false) {
       validateReviewTarget(target);
@@ -558,7 +212,7 @@ function repository(db: DatabaseSync): Transaction {
     async reviewWatchers(projectId) {
       return prepare('SELECT * FROM review_watchers WHERE project_id=? ORDER BY source')
         .all(projectId)
-        .map((row) => ({ ...decode(row), active: row.active === 1 })) as unknown as ReviewWatcher[];
+        .map((row) => ({ ...row, active: row.active === 1 })) as unknown as ReviewWatcher[];
     },
     async setReviewWatcher(incoming) {
       if (incoming.source === 'shared' && incoming.state === 'healthy') {
@@ -572,7 +226,7 @@ function repository(db: DatabaseSync): Transaction {
         incoming.source,
       );
       const next = nextReviewWatcher(
-        row ? ({ ...decode(row), active: row.active === 1 } as unknown as ReviewWatcher) : null,
+        row ? ({ ...row, active: row.active === 1 } as unknown as ReviewWatcher) : null,
         incoming,
       );
       prepare(
@@ -601,7 +255,7 @@ function repository(db: DatabaseSync): Transaction {
     },
     async reviewDispatch(projectId) {
       const row = prepare('SELECT * FROM review_dispatches WHERE project_id=?').get(projectId);
-      return row ? (decode(row) as unknown as ReviewDispatch) : null;
+      return row ? ({ ...row } as unknown as ReviewDispatch) : null;
     },
     async reviewDispatches(limit, afterProjectId) {
       page(limit, 0);
@@ -609,7 +263,7 @@ function repository(db: DatabaseSync): Transaction {
         `SELECT * FROM review_dispatches${afterProjectId === undefined ? '' : ' WHERE project_id>?'} ORDER BY project_id LIMIT ?`,
       )
         .all(...(afterProjectId === undefined ? [] : [afterProjectId]), limit)
-        .map(decode) as unknown as ReviewDispatch[];
+        .map((row) => ({ ...row })) as unknown as ReviewDispatch[];
     },
     async setReviewDispatch(
       projectId,
@@ -705,7 +359,7 @@ function repository(db: DatabaseSync): Transaction {
         prepare(
           `UPDATE execution_jobs SET ${keys.map((key) => `${key}=?`).join(',')} WHERE id=? AND project_id=? AND status=? AND reservation_token IS ? AND locked_until IS ?`,
         ).run(
-          ...keys.map((key) => encode(key, next[key])),
+          ...keys.map((key) => encode('execution_jobs', key, next[key])),
           previous.id,
           previous.project_id,
           previous.status,
@@ -730,15 +384,15 @@ function repository(db: DatabaseSync): Transaction {
           if ('in' in value) {
             const items = value.in as unknown[];
             if (!items.length) return '0';
-            values.push(...items.map((item) => encode(key, item)));
+            values.push(...items.map((item) => encode(table, key, item)));
             return `${name} IN (${items.map(() => '?').join(',')})`;
           }
           if ('gt' in value) {
-            values.push(encode(key, value.gt));
+            values.push(encode(table, key, value.gt));
             return `${name}>?`;
           }
         }
-        values.push(encode(key, value));
+        values.push(encode(table, key, value));
         return `${name}=?`;
       });
       const order = query.order
@@ -749,7 +403,7 @@ function repository(db: DatabaseSync): Transaction {
         `SELECT * FROM "${table}"${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''}${order ? ` ORDER BY ${order}` : ''} LIMIT ? OFFSET ?`,
       )
         .all(...values, query.limit ?? 1000, query.offset ?? 0)
-        .map(decode) as unknown as Tables[K][];
+        .map((row) => decode(table, row)) as unknown as Tables[K][];
     },
     async automaticallyAssigned(ticket) {
       const row = prepare(
@@ -771,7 +425,7 @@ function repository(db: DatabaseSync): Transaction {
         `SELECT q.* FROM notes q WHERE q.project_id=? AND q.ticket_id=? AND q.kind='question' AND q.blocking=? AND NOT EXISTS(SELECT 1 FROM notes a WHERE a.project_id=q.project_id AND a.ticket_id=q.ticket_id AND a.kind='answer' AND a.answer_to=q.id) ORDER BY q.created_at,q.id LIMIT ? OFFSET ?`,
       )
         .all(projectId, ticketId, Number(blocking), limit, offset)
-        .map(decode) as unknown as Note[];
+        .map((row) => decode('notes', row)) as unknown as Note[];
     },
     async workCandidates(
       projectId,
@@ -804,7 +458,7 @@ function repository(db: DatabaseSync): Transaction {
           limit,
           offset,
         )
-        .map(decode) as unknown as Tables['tickets'][];
+        .map((row) => decode('tickets', row)) as unknown as Tables['tickets'][];
     },
     async put<K extends Table>(table: K, value: Tables[K]) {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
@@ -834,7 +488,7 @@ function repository(db: DatabaseSync): Transaction {
               .join(',')}`;
       prepare(
         `INSERT INTO "${table}" (${keys.map((key) => field(table, key)).join(',')}) VALUES (${keys.map(() => '?').join(',')})${conflict}`,
-      ).run(...keys.map((key) => encode(key, record[key])));
+      ).run(...keys.map((key) => encode(table, key, record[key])));
     },
     async remove(table, id) {
       ensure(Object.hasOwn(columns, table), 'INVALID_QUERY', 'Unknown storage table.');
@@ -1190,7 +844,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           'SELECT * FROM jobs WHERE available_at<=? AND attempts<? AND (locked_until IS NULL OR locked_until<?) ORDER BY available_at,id LIMIT ?',
         )
         .all(now, MAX_INDEX_JOB_ATTEMPTS, now, limit)
-        .map(decode) as unknown as Job[];
+        .map((row) => decode('jobs', row)) as unknown as Job[];
       const update = db.prepare('UPDATE jobs SET locked_until=?,lock_token=? WHERE id=?');
       for (const job of jobs) {
         update.run(until, token, job.id);
@@ -1245,7 +899,7 @@ class SqliteStorage extends Handle implements StorageAdapter {
           'SELECT * FROM outbound_deliveries WHERE target_fingerprint=? AND sent_at IS NULL AND next_attempt_at<=? AND (locked_until IS NULL OR locked_until<=?) ORDER BY next_attempt_at,id LIMIT ?',
         )
         .all(targetFingerprint, now, now, limit)
-        .map(decode) as unknown as OutboundDelivery[];
+        .map((row) => decode('outbound_deliveries', row)) as unknown as OutboundDelivery[];
       const update = db.prepare(
         'UPDATE outbound_deliveries SET locked_until=?,lock_token=?,attempt_count=MIN(attempt_count+1,2147483647) WHERE id=?',
       );
