@@ -173,6 +173,54 @@ it('discovers existing and future enrollments with one config and deduplicates a
   assert.equal(health!.issue, null);
 });
 
+it('selects the native model and effort by project UUID on a shared target', async (t) => {
+  const s = await setup(t);
+  const other = await fixture(s.adapters);
+  const routes = new Map<string, string[]>();
+  const invoke = s.dependencies.invokeCodex;
+  s.dependencies.invokeCodex = async (...args) => {
+    const [, argv, , input] = args;
+    if (input) {
+      const key = [s.f, other].find((p) => input.includes(p.project.key + '-'))?.project.key;
+      assert.ok(key);
+      routes.set(key, [
+        argv[argv.indexOf('-m') + 1],
+        argv.find((arg) => arg.startsWith('model_reasoning_effort='))!,
+      ]);
+    }
+    return invoke(...args);
+  };
+  for (const p of [s.f, other]) {
+    await s.enroll(p);
+    await s.submit(p);
+  }
+  Object.assign(s.config, {
+    projectModels: { [s.f.project.id]: { reviewModel: 'project-only', reviewEffort: 'xhigh' } },
+  });
+  const host = await s.host();
+  assert.deepEqual(await host.runOnce(), { projects: 2, issues: 0 });
+  assert.deepEqual(routes.get(s.f.project.key), ['project-only', 'model_reasoning_effort="xhigh"']);
+  assert.deepEqual(routes.get(other.project.key), ['test-only', 'model_reasoning_effort="high"']);
+});
+
+it('rejects invalid project model settings before login or dispatch', async (t) => {
+  const s = await setup(t);
+  const model = { reviewModel: 'test', reviewEffort: 'xhigh' };
+  for (const projectModels of [
+    [],
+    { [s.f.project.key]: model },
+    { 'aaaaaaaa-1111-4111-8111-111111111111': model, 'AAAAAAAA-1111-4111-8111-111111111111': model },
+    { [s.f.project.id]: { reviewModel: 'test' } },
+    { [s.f.project.id]: { ...model, reviewModel: '' } },
+    { [s.f.project.id]: { ...model, reviewEffort: 'unknown' } },
+    { [s.f.project.id]: { ...model, reviewProxy: 'other' } },
+  ])
+    await assert.rejects(
+      createReviewHost({ ...s.config, projectModels }, { ...s.dependencies, invokeCodex: assert.fail }),
+      /projectModels|reviewModel|reviewEffort/,
+    );
+});
+
 it('records one phase-less binding decision and parks conflicting calls across host restarts', async (t) => {
   const s = await setup(t);
   await s.enroll(s.f);

@@ -18,6 +18,23 @@ The operator assigns each target a registered agent reviewer and an absolute wor
 
 The existing root must be operator owned and writable by the host account. Only explicitly enrolled projects get new `<PROJECT_KEY>/.review-evidence` directories. Creation and lookup enforce the same validated key, canonical root, containment and symlink checks. Existing manually provisioned targets remain supported with `provisionWorkspaces` omitted or false; their project/evidence directories must already exist. The host never repairs a redirect, replaces a file with a directory, moves evidence, or creates a per-project watcher config. Filesystem permissions still determine who can supply evidence; MCP does not upload files or grant filesystem access.
 
+## Project-specific reviewer models
+
+The operator can set `projectModels` at the top level of the private host configuration. Use the immutable project UUID from `project_get`. Each entry requires both a Codex model ID and an effort level. Projects without an entry keep the host defaults.
+
+```json
+{
+  "projectModels": {
+    "22222222-2222-4222-8222-222222222222": {
+      "reviewModel": "gpt-6.3-astra",
+      "reviewEffort": "xhigh"
+    }
+  }
+}
+```
+
+Check model availability on the host account. Run the host with `--check` to validate configuration and sign-in without sending evidence. Restart the host between reviews to apply changes. The setting preserves the existing verifier, proxy, evidence scope and consent. It does not enroll a project or retry past attempts. Remove the entry and restart to restore the defaults.
+
 ## Coordinator workflow
 
 Use the normal full MCP profile. A system administrator creates a project and grants its coordinator project-admin access. Select the registered agent reviewer through `project_create` or `project_update`; it must have verifier/admin membership. Human-policy projects permit shared advisory automation only.
