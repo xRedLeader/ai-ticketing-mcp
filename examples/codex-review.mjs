@@ -224,15 +224,19 @@ export function runCodex(binary, args, cwd, input) {
   });
 }
 
+export function validateReviewModel(model, effort) {
+  if (typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model))
+    throw new Error('Set reviewModel to an explicit Codex model ID.');
+  if (!['low', 'medium', 'high', 'xhigh'].includes(effort))
+    throw new Error('reviewEffort must be low, medium, high or xhigh.');
+}
+
 export async function checkCodex(config, invoke = runCodex) {
   if (config.reviewProxy !== undefined && config.reviewProxy !== 'headroom')
     throw new Error('reviewProxy must be headroom or omitted.');
   if (typeof config.codexPath !== 'string' || !isAbsolute(config.codexPath))
     throw new Error('Set codexPath to the absolute path of the native Codex executable.');
-  if (typeof config.reviewModel !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(config.reviewModel))
-    throw new Error('Set reviewModel to an explicit Codex model ID.');
-  if (!['low', 'medium', 'high', 'xhigh'].includes(config.reviewEffort ?? 'high'))
-    throw new Error('reviewEffort must be low, medium, high or xhigh.');
+  validateReviewModel(config.reviewModel, config.reviewEffort ?? 'high');
   const { stdout, stderr } = await invoke(config.codexPath, ['--no-daemon', 'login', 'status'], tmpdir());
   if (!/^Logged in using ChatGPT\s*$/im.test(stdout + '\n' + stderr))
     throw new Error('Sign in to Codex using ChatGPT as the account running the dispatcher.');

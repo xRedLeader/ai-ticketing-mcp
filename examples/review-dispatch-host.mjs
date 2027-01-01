@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { checkCodex, ReviewLaunchError } from './codex-review.mjs';
+import { checkCodex, ReviewLaunchError, validateReviewModel } from './codex-review.mjs';
 import { modelReview, openLedger, scanReviews } from './review-dispatch.mjs';
 
 const releaseRuntime = fileURLToPath(new URL('../dist/runtime.js', import.meta.url));
@@ -47,9 +47,32 @@ async function hostConfig(input, dependencies) {
   const config = {
     runtime: releaseRuntime,
     storageAdapter: 'postgres',
+    projectModels: {},
     ...input,
     reviewTransport: 'codex-cli',
   };
+  if (
+    !config.projectModels ||
+    typeof config.projectModels !== 'object' ||
+    Array.isArray(config.projectModels)
+  )
+    throw new Error('projectModels must be keyed by project UUID.');
+  const models = new Map();
+  for (const [id, settings] of Object.entries(config.projectModels)) {
+    if (
+      !uuid.test(id) ||
+      models.has(id.toLowerCase()) ||
+      !settings ||
+      Object.keys(settings).some((key) => !['reviewModel', 'reviewEffort'].includes(key))
+    )
+      throw new Error(
+        'Each projectModels entry requires a unique project UUID and only reviewModel and reviewEffort.',
+      );
+    const { reviewModel, reviewEffort } = settings;
+    validateReviewModel(reviewModel, reviewEffort);
+    models.set(id.toLowerCase(), { reviewModel, reviewEffort });
+  }
+  config.projectModels = models;
   if (!['sqlite', 'postgres'].includes(config.storageAdapter))
     throw new Error('storageAdapter must be sqlite or postgres.');
   for (const key of ['runtime', 'ledger', ...(config.storageAdapter === 'sqlite' ? ['sqlite'] : [])]) {
@@ -433,6 +456,7 @@ export async function createReviewHost(input, dependencies = {}) {
             });
             const reviewConfig = {
               ...config,
+              ...config.projectModels.get(enrollment.project_id.toLowerCase()),
               ...paths,
               bindingReviews: enrollment.authority === 'binding',
             };
